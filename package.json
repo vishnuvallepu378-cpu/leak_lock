@@ -1,0 +1,39 @@
+{
+  "name": "leaklock",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite build && python3 server.py",
+    "build": "vite build",
+    "start": "python3 server.py",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js leaklock_py/__pycache__ tests/__pycache__",
+    "lint": "tsc --noEmit",
+    "test": "python3 -m unittest discover -s tests -v"
+  },
+  "dependencies": {
+    "@google/genai": "^2.32.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@vitejs/plugin-react": "^6.3.1",
+    "chart.js": "^4.6.3",
+    "dotenv": "^17.4.2",
+    "express": "^4.22.3",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.43.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.2"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.7.1",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

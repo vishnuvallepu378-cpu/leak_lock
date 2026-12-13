@@ -1,0 +1,2090 @@
+from __future__ import annotations
+
+import base64
+import hmac
+import json
+import os
+import re
+import sqlite3
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from .audit_logger import append_audit_log, get_sanitized_audit_logs, verify_audit_hash_chain
+from .crypto import generate_random_token, hash_password, sha256_hex, verify_password
+from .db import db_write_lock, get_db
+from .differential_privacy import compute_differentially_private_result, deduct_privacy_budget_atomic
+from .leakage_detection import assess_leakage_risk
+from .query_parser import evaluate_cohort_and_values, parse_and_validate_analytical_query
+from .query_similarity import analyze_query_similarity
+
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+GOOGLE_CLIENT_ID_RE = re.compile(r"^\d+-[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com$")
+SAFE_DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$")
+
+
+@dataclass
+class RequestContext:
+    method: str
+    path: str
+    query: dict[str, list[str]]
+    headers: dict[str, str]
+    body: Any
+    ip: str
+    user_agent: str
+    auth: dict[str, Any] | None = None
+
+
+class HttpResult:
+    def __init__(self, status: int, data: Any):
+        self.status = status
+        self.data = data
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _parse_iso_dt(value: str) -> datetime:
+    cleaned = value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _get_query_param(ctx: RequestContext, key: str, default: str = "") -> str:
+    vals = ctx.query.get(key)
+    return vals[0] if vals else default
+
+
+def _get_google_oauth_config() -> tuple[str | None, bool]:
+    raw = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip().strip('"').strip("'")
+    if not raw:
+        return None, False
+    if not GOOGLE_CLIENT_ID_RE.match(raw):
+        return None, True
+    return raw, False
+
+
+def _create_session(
+    db: sqlite3.Connection,
+    user_id: int,
+    remember_me: bool,
+    ip: str,
+    user_agent: str,
+) -> dict[str, str]:
+    raw_token = generate_random_token(32)
+    token_hash = sha256_hex(raw_token)
+    ttl = timedelta(days=30) if remember_me else timedelta(hours=12)
+    expires_at = _iso_utc(datetime.now(timezone.utc) + ttl)
+    db.execute(
+        """
+        INSERT INTO user_sessions (user_id, token_hash, remember_me, ip_address, user_agent, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (user_id, token_hash, 1 if remember_me else 0, ip, user_agent[:200], expires_at),
+    )
+    return {"token": raw_token, "expiresAt": expires_at}
+
+
+def _format_user_response(db: sqlite3.Connection, user_id: int) -> dict[str, Any] | None:
+    row = db.execute(
+        """
+        SELECT u.id, u.full_name, u.email, u.auth_provider, u.is_active, u.email_verified,
+               u.avatar_url, u.created_at, r.name as role_name
+        FROM users u
+        INNER JOIN roles r ON r.id = u.role_id
+        WHERE u.id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "fullName": row["full_name"],
+        "email": row["email"],
+        "role": row["role_name"],
+        "authProvider": row["auth_provider"],
+        "isActive": bool(row["is_active"]),
+        "emailVerified": bool(row["email_verified"]),
+        "avatarUrl": row["avatar_url"],
+        "createdAt": row["created_at"],
+    }
+
+
+def _verify_server_admin_passcode(db: sqlite3.Connection, passcode: Any) -> dict[str, Any]:
+    configured_passcode = (os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()
+    db_row = db.execute(
+        "SELECT setting_value FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'"
+    ).fetchone()
+
+    if db_row and db_row["setting_value"]:
+        if not isinstance(passcode, str) or not verify_password(passcode.strip(), db_row["setting_value"]):
+            return {"configured": True, "valid": False, "error": "Invalid Server Admin Passcode."}
+        return {"configured": True, "valid": True}
+
+    if configured_passcode:
+        if not isinstance(passcode, str):
+            return {"configured": True, "valid": False, "error": "Server Admin Passcode is required."}
+        a = passcode.strip().encode("utf-8")
+        b = configured_passcode.encode("utf-8")
+        if len(a) != len(b) or not hmac.compare_digest(a, b):
+            return {"configured": True, "valid": False, "error": "Invalid Server Admin Passcode."}
+        return {"configured": True, "valid": True}
+
+    return {"configured": False, "valid": False}
+
+
+def _require_auth(ctx: RequestContext) -> HttpResult | None:
+    header = ctx.headers.get("authorization") or ""
+    if not header.startswith("Bearer "):
+        return HttpResult(401, {"error": "Authentication required. Sign in to continue."})
+    raw_token = header[len("Bearer ") :].strip()
+    if not raw_token:
+        return HttpResult(401, {"error": "Invalid authorization token."})
+
+    token_hash = sha256_hex(raw_token)
+    with db_write_lock() as db:
+        row = db.execute(
+            """
+            SELECT s.id as session_id, s.expires_at, s.revoked_at,
+                   u.id as user_id, u.email, u.full_name, u.is_active,
+                   r.name as role_name
+            FROM user_sessions s
+            INNER JOIN users u ON u.id = s.user_id
+            INNER JOIN roles r ON r.id = u.role_id
+            WHERE s.token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+
+        if not row:
+            return HttpResult(401, {"error": "Session not recognized. Please sign in again."})
+        if row["revoked_at"]:
+            return HttpResult(401, {"error": "Session has been revoked. Please sign in again."})
+        if _parse_iso_dt(row["expires_at"]) <= datetime.now(timezone.utc):
+            db.execute("UPDATE user_sessions SET revoked_at = datetime('now') WHERE id = ?", (row["session_id"],))
+            return HttpResult(401, {"error": "Session expired. Please sign in again."})
+        if not row["is_active"]:
+            return HttpResult(403, {"error": "Account has been deactivated by an administrator."})
+
+        ctx.auth = {
+            "id": row["user_id"],
+            "email": row["email"],
+            "fullName": row["full_name"],
+            "role": row["role_name"],
+            "sessionId": row["session_id"],
+        }
+    return None
+
+
+def _require_admin(ctx: RequestContext) -> HttpResult | None:
+    err = _require_auth(ctx)
+    if err:
+        return err
+    if not ctx.auth or ctx.auth["role"] != "Admin":
+        return HttpResult(403, {"error": "Administrator privileges required for this action."})
+    return None
+
+
+def _password_strength_error(pw: Any, label: str = "Password") -> str | None:
+    if not isinstance(pw, str) or len(pw) < 8:
+        return f"{label} must be at least 8 characters long."
+    if not re.search(r"[A-Z]", pw) or not re.search(r"[a-z]", pw) or not re.search(r"[0-9]", pw):
+        return f"{label} must contain uppercase, lowercase, and numeric characters."
+    return None
+
+
+def _decode_b64_utf8(value: str) -> str:
+    return base64.b64decode(value, validate=True).decode("utf-8")
+
+
+def _row_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+def dispatch_api(ctx: RequestContext) -> HttpResult:
+    path = ctx.path
+    method = ctx.method.upper()
+    body = ctx.body if isinstance(ctx.body, dict) else {}
+
+    if method == "GET" and path == "/api/health":
+        return HttpResult(200, {"status": "ok", "service": "Leak Lock", "runtime": "python"})
+
+    # --- AUTH ROUTES ---
+    if method == "GET" and path == "/api/auth/config":
+        with db_write_lock() as db:
+            admin_cnt = db.execute(
+                """
+                SELECT COUNT(*) as cnt FROM users u
+                INNER JOIN roles r ON r.id = u.role_id
+                WHERE r.name = 'Admin'
+                """
+            ).fetchone()["cnt"]
+            client_id, invalid = _get_google_oauth_config()
+            db_passcode = db.execute(
+                "SELECT setting_value FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'"
+            ).fetchone()
+            return HttpResult(
+                200,
+                {
+                    "googleClientId": client_id,
+                    "googleClientIdInvalid": invalid,
+                    "hasAdminAccount": admin_cnt > 0,
+                    "adminPasscodeConfigured": bool(
+                        (db_passcode and db_passcode["setting_value"])
+                        or (os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()
+                    ),
+                },
+            )
+
+    if method == "POST" and path == "/api/auth/register":
+        full_name = body.get("fullName")
+        email = body.get("email")
+        password = body.get("password")
+        accept_terms = body.get("acceptTerms")
+
+        if not isinstance(full_name, str) or len(full_name.strip()) < 2 or len(full_name.strip()) > 100:
+            return HttpResult(400, {"error": "Full name must be between 2 and 100 characters."})
+        if not isinstance(email, str) or not EMAIL_RE.match(email.strip().lower()):
+            return HttpResult(400, {"error": "Enter a valid email address."})
+        pw_err = _password_strength_error(password, "Password")
+        if pw_err:
+            return HttpResult(400, {"error": pw_err})
+        if not accept_terms:
+            return HttpResult(400, {"error": "You must accept the Privacy Policy and Terms of Use."})
+
+        normalized_email = email.strip().lower()
+        with db_write_lock() as db:
+            if db.execute("SELECT id FROM users WHERE email = ?", (normalized_email,)).fetchone():
+                return HttpResult(409, {"error": "An account with this email already exists."})
+
+            user_role = db.execute("SELECT id FROM roles WHERE name = 'User'").fetchone()
+            password_hash = hash_password(password)
+            verification_token = generate_random_token(16)
+
+            cur = db.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, role_id, auth_provider, is_active, email_verified, verification_token)
+                VALUES (?, ?, ?, ?, 'local', 1, 0, ?)
+                """,
+                (full_name.strip(), normalized_email, password_hash, user_role["id"], verification_token),
+            )
+            new_user_id = int(cur.lastrowid)
+            db.execute(
+                """
+                INSERT INTO privacy_budgets (user_id, total_epsilon, used_epsilon, max_query_epsilon)
+                VALUES (?, 5.0, 0.0, 1.0)
+                """,
+                (new_user_id,),
+            )
+            append_audit_log(
+                db,
+                user_id=new_user_id,
+                action="USER_REGISTERED",
+                details={"outcome": "Created", "email": normalized_email, "role": "User", "ip": ctx.ip},
+            )
+            session = _create_session(db, new_user_id, False, ctx.ip, ctx.user_agent)
+            return HttpResult(
+                201,
+                {
+                    "message": "Account registered. Please verify your email using the verification code.",
+                    "token": session["token"],
+                    "expiresAt": session["expiresAt"],
+                    "verificationToken": verification_token,
+                    "user": _format_user_response(db, new_user_id),
+                },
+            )
+
+    if method == "POST" and path == "/api/auth/verify-email":
+        email = body.get("email")
+        token = body.get("token")
+        if not isinstance(email, str) or not isinstance(token, str) or not token.strip():
+            return HttpResult(400, {"error": "Email and verification token are required."})
+        with db_write_lock() as db:
+            user = db.execute(
+                "SELECT id, verification_token, email_verified FROM users WHERE email = ?",
+                (email.strip().lower(),),
+            ).fetchone()
+            if not user:
+                return HttpResult(404, {"error": "Account not found."})
+            if user["email_verified"]:
+                return HttpResult(200, {"message": "Email address is already verified.", "emailVerified": True})
+            if not user["verification_token"] or user["verification_token"] != token.strip():
+                return HttpResult(400, {"error": "Invalid email verification token."})
+
+            db.execute(
+                "UPDATE users SET email_verified = 1, verification_token = NULL, updated_at = datetime('now') WHERE id = ?",
+                (user["id"],),
+            )
+            append_audit_log(
+                db,
+                user_id=user["id"],
+                action="EMAIL_VERIFIED",
+                details={"outcome": "Verified", "ip": ctx.ip},
+            )
+            return HttpResult(200, {"message": "Email address verified successfully.", "emailVerified": True})
+
+    if method == "POST" and path == "/api/auth/login":
+        email = body.get("email")
+        password = body.get("password")
+        remember_me = bool(body.get("rememberMe"))
+        if not isinstance(email, str) or not isinstance(password, str):
+            return HttpResult(400, {"error": "Email and password are required."})
+
+        normalized_email = email.strip().lower()
+        with db_write_lock() as db:
+            user = db.execute(
+                "SELECT id, password_hash, is_active, auth_provider FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+            if not user or not verify_password(password, user["password_hash"]):
+                return HttpResult(401, {"error": "Invalid email address or password."})
+            if not user["is_active"]:
+                return HttpResult(403, {"error": "Your account has been deactivated. Contact an administrator."})
+
+            session = _create_session(db, user["id"], remember_me, ctx.ip, ctx.user_agent)
+            append_audit_log(
+                db,
+                user_id=user["id"],
+                action="USER_LOGIN",
+                details={"outcome": "Success", "provider": "local", "ip": ctx.ip},
+            )
+            return HttpResult(
+                200,
+                {
+                    "token": session["token"],
+                    "expiresAt": session["expiresAt"],
+                    "user": _format_user_response(db, user["id"]),
+                },
+            )
+
+    if method == "POST" and path in ("/api/auth/claim-admin", "/api/auth/bootstrap"):
+        full_name = body.get("fullName")
+        email = body.get("email")
+        password = body.get("password")
+        passcode = body.get("passcode")
+
+        with db_write_lock() as db:
+            existing_admin = db.execute(
+                """
+                SELECT COUNT(*) as cnt FROM users u
+                INNER JOIN roles r ON r.id = u.role_id
+                WHERE r.name = 'Admin'
+                """
+            ).fetchone()["cnt"]
+
+            passcode_check = _verify_server_admin_passcode(db, passcode)
+            if passcode_check["configured"]:
+                if not passcode_check["valid"]:
+                    return HttpResult(401, {"error": passcode_check.get("error") or "Invalid Server Admin Passcode."})
+            elif existing_admin > 0:
+                return HttpResult(
+                    409,
+                    {
+                        "error": "An Administrator account is already claimed. Ask an existing Admin to assign your role or configure LEAKLOCK_ADMIN_PASSCODE."
+                    },
+                )
+
+            if not isinstance(full_name, str) or len(full_name.strip()) < 2:
+                return HttpResult(400, {"error": "Administrator full name is required."})
+            if not isinstance(email, str) or not EMAIL_RE.match(email.strip().lower()):
+                return HttpResult(400, {"error": "Valid email address is required."})
+            if not isinstance(password, str) or len(password) < 8:
+                return HttpResult(400, {"error": "Password must be at least 8 characters."})
+
+            normalized_email = email.strip().lower()
+            admin_role = db.execute("SELECT id FROM roles WHERE name = 'Admin'").fetchone()
+            password_hash = hash_password(password)
+            existing_user = db.execute("SELECT id FROM users WHERE email = ?", (normalized_email,)).fetchone()
+
+            if existing_user:
+                db.execute(
+                    """
+                    UPDATE users
+                    SET full_name = ?, password_hash = ?, role_id = ?, email_verified = 1, is_active = 1, updated_at = datetime('now')
+                    WHERE id = ?
+                    """,
+                    (full_name.strip(), password_hash, admin_role["id"], existing_user["id"]),
+                )
+                admin_user_id = int(existing_user["id"])
+            else:
+                cur = db.execute(
+                    """
+                    INSERT INTO users (full_name, email, password_hash, role_id, auth_provider, is_active, email_verified)
+                    VALUES (?, ?, ?, ?, 'local', 1, 1)
+                    """,
+                    (full_name.strip(), normalized_email, password_hash, admin_role["id"]),
+                )
+                admin_user_id = int(cur.lastrowid)
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO privacy_budgets (user_id, total_epsilon, used_epsilon, max_query_epsilon)
+                    VALUES (?, 5.0, 0.0, 1.0)
+                    """,
+                    (admin_user_id,),
+                )
+
+            append_audit_log(
+                db,
+                user_id=admin_user_id,
+                action="ADMIN_BOOTSTRAP_CLAIMED",
+                details={"outcome": "Success", "email": normalized_email, "ip": ctx.ip},
+            )
+            session = _create_session(db, admin_user_id, False, ctx.ip, ctx.user_agent)
+            return HttpResult(
+                201,
+                {
+                    "token": session["token"],
+                    "expiresAt": session["expiresAt"],
+                    "user": _format_user_response(db, admin_user_id),
+                },
+            )
+
+    if method == "POST" and path == "/api/auth/google":
+        id_token = body.get("idToken")
+        client_id, invalid = _get_google_oauth_config()
+        if not client_id:
+            return HttpResult(
+                503,
+                {
+                    "error": (
+                        "Configured GOOGLE_CLIENT_ID is invalid. Set GOOGLE_CLIENT_ID to a Web OAuth 2.0 Client ID ending in .apps.googleusercontent.com."
+                        if invalid
+                        else "Google OAuth 2.0 is not configured on this server (missing GOOGLE_CLIENT_ID)."
+                    )
+                },
+            )
+        if not isinstance(id_token, str) or not id_token.strip():
+            return HttpResult(400, {"error": "Missing Google ID token."})
+
+        try:
+            url = f"https://oauth2.googleapis.com/tokeninfo?id_token={urllib.parse.quote(id_token.strip())}"
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                if resp.status != 200:
+                    return HttpResult(401, {"error": "Google ID token verification failed."})
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError:
+            return HttpResult(401, {"error": "Google ID token verification failed."})
+        except Exception:
+            return HttpResult(502, {"error": "Unable to verify Google token with identity provider."})
+
+        if (
+            payload.get("aud") != client_id
+            or not payload.get("sub")
+            or not payload.get("email")
+            or str(payload.get("email_verified")).lower() != "true"
+        ):
+            return HttpResult(401, {"error": "Google token audience or email verification failed."})
+
+        normalized_email = str(payload["email"]).lower()
+        sub = str(payload["sub"])
+        with db_write_lock() as db:
+            existing = db.execute(
+                "SELECT id, is_active FROM users WHERE google_sub = ? OR email = ?",
+                (sub, normalized_email),
+            ).fetchone()
+            if existing:
+                if not existing["is_active"]:
+                    return HttpResult(403, {"error": "Account deactivated by administrator."})
+                db.execute(
+                    "UPDATE users SET google_sub = ?, email_verified = 1, updated_at = datetime('now') WHERE id = ?",
+                    (sub, existing["id"]),
+                )
+                user_id = int(existing["id"])
+            else:
+                user_role = db.execute("SELECT id FROM roles WHERE name = 'User'").fetchone()
+                cur = db.execute(
+                    """
+                    INSERT INTO users (full_name, email, password_hash, role_id, auth_provider, google_sub, is_active, email_verified)
+                    VALUES (?, ?, NULL, ?, 'google', ?, 1, 1)
+                    """,
+                    (payload.get("name") or normalized_email.split("@")[0], normalized_email, user_role["id"], sub),
+                )
+                user_id = int(cur.lastrowid)
+                db.execute(
+                    """
+                    INSERT INTO privacy_budgets (user_id, total_epsilon, used_epsilon, max_query_epsilon)
+                    VALUES (?, 5.0, 0.0, 1.0)
+                    """,
+                    (user_id,),
+                )
+
+            append_audit_log(
+                db,
+                user_id=user_id,
+                action="GOOGLE_OAUTH_LOGIN",
+                details={"outcome": "Success", "email": normalized_email, "ip": ctx.ip},
+            )
+            session = _create_session(db, user_id, False, ctx.ip, ctx.user_agent)
+            return HttpResult(
+                200,
+                {
+                    "token": session["token"],
+                    "expiresAt": session["expiresAt"],
+                    "user": _format_user_response(db, user_id),
+                },
+            )
+
+    if method == "POST" and path in ("/api/auth/forgot-password", "/api/auth/reset-password"):
+        return HttpResult(
+            403,
+            {
+                "error": "Self-service passcode resets are disabled. Only an Administrator can change or reset account passcodes."
+            },
+        )
+
+    if method == "POST" and path == "/api/auth/request-passcode-reset":
+        email = body.get("email")
+        reason = body.get("reason")
+        if not isinstance(email, str) or not EMAIL_RE.match(email.strip().lower()):
+            return HttpResult(400, {"error": "Enter a valid account email address."})
+
+        normalized_email = email.strip().lower()
+        clean_reason = reason.strip()[:200] if isinstance(reason, str) else ""
+        with db_write_lock() as db:
+            user = db.execute("SELECT id, is_active FROM users WHERE email = ?", (normalized_email,)).fetchone()
+            if user and user["is_active"]:
+                existing_pending = db.execute(
+                    """
+                    SELECT id FROM passcode_reset_requests
+                    WHERE user_id = ? AND status = 'Pending' AND created_at >= datetime('now', '-10 minutes')
+                    """,
+                    (user["id"],),
+                ).fetchone()
+                if not existing_pending:
+                    db.execute(
+                        "INSERT INTO passcode_reset_requests (user_id, reason, status) VALUES (?, ?, 'Pending')",
+                        (user["id"], clean_reason or None),
+                    )
+                    append_audit_log(
+                        db,
+                        user_id=user["id"],
+                        action="PASSCODE_RESET_REQUESTED",
+                        details={"outcome": "PendingAdminReview", "email": normalized_email, "ip": ctx.ip},
+                    )
+
+        return HttpResult(
+            200,
+            {
+                "ok": True,
+                "message": "Passcode reset request submitted. If an active account matches that email, an Administrator can now update your passcode from the Admin Console.",
+            },
+        )
+
+    if method == "POST" and path == "/api/auth/admin-recover-passcode":
+        email = body.get("email")
+        passcode = body.get("passcode")
+        new_password = body.get("newPassword")
+
+        if not isinstance(email, str) or not EMAIL_RE.match(email.strip().lower()):
+            return HttpResult(400, {"error": "Enter a valid account email address."})
+        pw_err = _password_strength_error(new_password, "New passcode")
+        if pw_err:
+            return HttpResult(400, {"error": pw_err})
+
+        with db_write_lock() as db:
+            passcode_check = _verify_server_admin_passcode(db, passcode)
+            if not passcode_check["configured"] or not passcode_check["valid"]:
+                return HttpResult(
+                    401,
+                    {
+                        "error": (
+                            passcode_check.get("error") or "Invalid Server Admin Passcode."
+                            if passcode_check["configured"]
+                            else "Server Admin Passcode is not configured on this server."
+                        )
+                    },
+                )
+
+            normalized_email = email.strip().lower()
+            target_user = db.execute(
+                """
+                SELECT u.id, u.is_active, r.name as role
+                FROM users u
+                INNER JOIN roles r ON r.id = u.role_id
+                WHERE u.email = ?
+                """,
+                (normalized_email,),
+            ).fetchone()
+            if not target_user or not target_user["is_active"]:
+                return HttpResult(404, {"error": "No active account found for that email address."})
+
+            next_hash = hash_password(new_password)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute(
+                    "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?",
+                    (next_hash, target_user["id"]),
+                )
+                db.execute(
+                    "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL",
+                    (target_user["id"],),
+                )
+                db.execute(
+                    """
+                    UPDATE passcode_reset_requests
+                    SET status = 'Resolved', resolved_by = ?, resolved_at = datetime('now')
+                    WHERE user_id = ? AND status = 'Pending'
+                    """,
+                    (target_user["id"], target_user["id"]),
+                )
+                append_audit_log(
+                    db,
+                    user_id=target_user["id"],
+                    action=(
+                        "ADMIN_PASSCODE_RECOVERED"
+                        if target_user["role"] == "Admin"
+                        else "USER_PASSCODE_RESET_WITH_ADMIN_PASSCODE"
+                    ),
+                    details={
+                        "outcome": "Success",
+                        "email": normalized_email,
+                        "role": target_user["role"],
+                        "ip": ctx.ip,
+                    },
+                )
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
+
+            role_label = "Administrator" if target_user["role"] == "Admin" else "User"
+            return HttpResult(
+                200,
+                {
+                    "ok": True,
+                    "role": target_user["role"],
+                    "message": f"{role_label} passcode updated. Sign in with your new passcode.",
+                },
+            )
+
+    if method == "GET" and path == "/api/auth/me":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        db = get_db()
+        user = _format_user_response(db, ctx.auth["id"])
+        sessions = _row_dicts(
+            db.execute(
+                """
+                SELECT id, remember_me, ip_address, user_agent, expires_at, created_at
+                FROM user_sessions
+                WHERE user_id = ? AND revoked_at IS NULL
+                ORDER BY id DESC LIMIT 10
+                """,
+                (ctx.auth["id"],),
+            ).fetchall()
+        )
+        return HttpResult(200, {"user": user, "activeSessions": sessions})
+
+    if method == "POST" and path == "/api/auth/change-password":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        with db_write_lock() as db:
+            if ctx.auth["role"] != "Admin":
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="UNAUTHORIZED_PASSCODE_CHANGE_ATTEMPT",
+                    details={"outcome": "Blocked", "ip": ctx.ip},
+                )
+                return HttpResult(403, {"error": "Only an Administrator can change account passcodes."})
+
+            current_password = body.get("currentPassword")
+            new_password = body.get("newPassword")
+            pw_err = _password_strength_error(new_password, "New passcode")
+            if pw_err:
+                return HttpResult(400, {"error": pw_err})
+
+            user = db.execute("SELECT id, password_hash FROM users WHERE id = ?", (ctx.auth["id"],)).fetchone()
+            if user["password_hash"] and not verify_password(str(current_password or ""), user["password_hash"]):
+                return HttpResult(401, {"error": "Current passcode is incorrect."})
+
+            new_hash = hash_password(new_password)
+            db.execute(
+                "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?",
+                (new_hash, ctx.auth["id"]),
+            )
+            append_audit_log(
+                db,
+                user_id=ctx.auth["id"],
+                action="ADMIN_PASSCODE_CHANGED",
+                details={"outcome": "Success", "ip": ctx.ip},
+            )
+            return HttpResult(200, {"message": "Administrator passcode updated successfully."})
+
+    if method == "PATCH" and path == "/api/auth/profile":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        full_name = body.get("fullName")
+        avatar_url = body.get("avatarUrl")
+        has_full_name = "fullName" in body and body.get("fullName") is not None
+        has_avatar = "avatarUrl" in body
+
+        with db_write_lock() as db:
+            current = db.execute(
+                "SELECT full_name, avatar_url FROM users WHERE id = ?", (ctx.auth["id"],)
+            ).fetchone()
+            next_name = current["full_name"]
+            if has_full_name:
+                if not isinstance(full_name, str) or len(full_name.strip()) < 2 or len(full_name.strip()) > 100:
+                    return HttpResult(400, {"error": "Full name must be between 2 and 100 characters."})
+                next_name = full_name.strip()
+
+            next_avatar = current["avatar_url"]
+            if has_avatar:
+                if avatar_url is None or avatar_url == "":
+                    next_avatar = ""
+                elif isinstance(avatar_url, str):
+                    trimmed = avatar_url.strip()
+                    if trimmed == "":
+                        next_avatar = ""
+                    elif SAFE_DATA_IMAGE_RE.match(trimmed) and len(trimmed) <= 600_000:
+                        next_avatar = trimmed
+                    else:
+                        return HttpResult(400, {"error": "Profile photo must be a PNG, JPEG, or WebP image under 450 KB."})
+                else:
+                    return HttpResult(400, {"error": "Invalid avatar format."})
+
+            db.execute(
+                "UPDATE users SET full_name = ?, avatar_url = ?, updated_at = datetime('now') WHERE id = ?",
+                (next_name, next_avatar, ctx.auth["id"]),
+            )
+            append_audit_log(
+                db,
+                user_id=ctx.auth["id"],
+                action="PROFILE_UPDATED",
+                details={"outcome": "Updated", "avatarChanged": has_avatar, "ip": ctx.ip},
+            )
+            return HttpResult(200, {"user": _format_user_response(db, ctx.auth["id"])})
+
+    if method == "POST" and path == "/api/auth/logout":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        with db_write_lock() as db:
+            db.execute("UPDATE user_sessions SET revoked_at = datetime('now') WHERE id = ?", (ctx.auth["sessionId"],))
+            append_audit_log(
+                db,
+                user_id=ctx.auth["id"],
+                action="USER_LOGOUT",
+                details={"outcome": "Success", "ip": ctx.ip},
+            )
+            return HttpResult(200, {"message": "Signed out cleanly."})
+
+    # --- QUERY ROUTES ---
+    if method == "GET" and path == "/api/queries/schema-info":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        return HttpResult(
+            200,
+            {
+                "approvedTable": "employees",
+                "operations": ["AVG", "COUNT", "SUM", "MIN", "MAX"],
+                "attributes": [
+                    {"name": "salary", "label": "Annual Salary (INR)", "unit": "INR", "bounds": [30000, 350000]},
+                    {"name": "bonus", "label": "Annual Bonus (INR)", "unit": "INR", "bounds": [0, 120000]},
+                    {"name": "performance_score", "label": "Performance Rating", "unit": "points", "bounds": [1, 5]},
+                    {"name": "tenure_years", "label": "Tenure", "unit": "years", "bounds": [0, 40]},
+                ],
+                "filters": {
+                    "department": ["Department A", "Department B", "Department C", "Department D"],
+                    "gender": ["Female", "Male"],
+                    "role_level": ["Associate", "Senior", "Manager", "Director"],
+                    "age_bracket": ["25-34", "35-44", "45-54", "55+"],
+                },
+                "presets": [
+                    {
+                        "label": "Dept A Mean Salary",
+                        "query": "SELECT AVG(salary) FROM employees WHERE department = 'Department A'",
+                        "epsilonCost": 0.5,
+                    },
+                    {
+                        "label": "Dept A Female Mean Salary",
+                        "query": "SELECT AVG(salary) FROM employees WHERE department = 'Department A' AND gender = 'Female'",
+                        "epsilonCost": 0.5,
+                    },
+                    {
+                        "label": "Dept A Male Mean Salary (Differencing Test)",
+                        "query": "SELECT AVG(salary) FROM employees WHERE department = 'Department A' AND gender = 'Male'",
+                        "epsilonCost": 0.5,
+                    },
+                    {
+                        "label": "Small-Cohort Probe (Director Dept A)",
+                        "query": "SELECT AVG(salary) FROM employees WHERE department = 'Department A' AND role_level = 'Director'",
+                        "epsilonCost": 0.4,
+                    },
+                    {
+                        "label": "Company-Wide Count",
+                        "query": "SELECT COUNT(*) FROM employees",
+                        "epsilonCost": 0.3,
+                    },
+                ],
+            },
+        )
+
+    if method == "POST" and path == "/api/queries/submit":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        started_at = time.monotonic()
+        user_id = ctx.auth["id"]
+        query_text = body.get("queryText")
+        encoded_query = body.get("encodedQuery")
+        epsilon_cost_raw = body.get("epsilonCost")
+
+        resolved_query = query_text
+        if isinstance(encoded_query, str) and encoded_query.strip():
+            try:
+                resolved_query = _decode_b64_utf8(encoded_query.strip())
+            except Exception:
+                return HttpResult(400, {"error": "Invalid encoded query payload."})
+
+        try:
+            parsed_epsilon = float(0.5 if epsilon_cost_raw is None else epsilon_cost_raw)
+        except (TypeError, ValueError):
+            parsed_epsilon = float("nan")
+        if not (0.1 <= parsed_epsilon <= 2.0):
+            return HttpResult(400, {"error": "Epsilon cost per query must be between 0.1 and 2.0."})
+
+        with db_write_lock() as db:
+            budget_row = db.execute(
+                "SELECT total_epsilon, used_epsilon, max_query_epsilon FROM privacy_budgets WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if not budget_row:
+                return HttpResult(404, {"error": "Privacy budget record not found."})
+
+            remaining_epsilon = round(max(0.0, float(budget_row["total_epsilon"]) - float(budget_row["used_epsilon"])), 4)
+            parse_res = parse_and_validate_analytical_query(resolved_query)
+
+            if not parse_res["ok"]:
+                raw_str = resolved_query.strip()[:400] if isinstance(resolved_query, str) else ""
+                cur = db.execute(
+                    """
+                    INSERT INTO queries
+                    (user_id, dataset_name, query_text, normalized_signature, operation_type, target_attribute,
+                     filter_predicate, cohort_size, status, block_reason, similarity_score, risk_score, risk_level,
+                     epsilon_cost, noisy_result_json, recommended_action)
+                    VALUES (?, 'employees', ?, 'BLOCKED_INVALID_SYNTAX', 'INVALID', 'none', '{}', 0, 'Blocked', ?, 0, 95, 'Critical', 0, NULL, ?)
+                    """,
+                    (
+                        user_id,
+                        raw_str or "<empty>",
+                        parse_res["reason"],
+                        "Rewrite using approved single-aggregate SELECT syntax on employees.",
+                    ),
+                )
+                query_id = int(cur.lastrowid)
+                db.execute(
+                    """
+                    INSERT INTO leakage_alerts (user_id, query_id, alert_type, severity, description, recommended_action)
+                    VALUES (?, ?, 'SQL_FIREWALL_BLOCK', 'Critical', ?, ?)
+                    """,
+                    (user_id, query_id, parse_res["reason"], "Use only approved single-aggregate queries on employees."),
+                )
+                exec_ms = max(1, int((time.monotonic() - started_at) * 1000))
+                db.execute(
+                    """
+                    INSERT INTO query_history (query_id, user_id, event_type, execution_ms, details)
+                    VALUES (?, ?, 'QUERY_BLOCKED_FIREWALL', ?, ?)
+                    """,
+                    (query_id, user_id, exec_ms, parse_res["reason"]),
+                )
+                append_audit_log(
+                    db,
+                    user_id=user_id,
+                    query_id=query_id,
+                    action="QUERY_BLOCKED_SQL_FIREWALL",
+                    details={"outcome": "Blocked", "reason": parse_res["reason"], "ip": ctx.ip},
+                )
+                return HttpResult(
+                    400,
+                    {
+                        "queryId": query_id,
+                        "status": "Blocked",
+                        "blockReason": parse_res["reason"],
+                        "riskScore": 95,
+                        "riskLevel": "Critical",
+                        "similarityScore": 0,
+                        "epsilonCost": 0,
+                        "recommendedAction": "Rewrite using approved single-aggregate SELECT syntax on employees.",
+                        "relatedQueries": [],
+                        "dpResult": None,
+                        "budget": {
+                            "totalEpsilon": budget_row["total_epsilon"],
+                            "usedEpsilon": budget_row["used_epsilon"],
+                            "remainingEpsilon": remaining_epsilon,
+                        },
+                        "executionMs": exec_ms,
+                    },
+                )
+
+            parsed = parse_res["parsed"]
+            evaluated = evaluate_cohort_and_values(db, parsed)
+            similarity = analyze_query_similarity(db, user_id, parsed, evaluated["rowIds"])
+            assessment = assess_leakage_risk(
+                parsed=parsed,
+                cohort_size=evaluated["cohortSize"],
+                epsilon_cost=parsed_epsilon,
+                remaining_epsilon=remaining_epsilon,
+                similarity=similarity,
+            )
+
+            final_status = "Allowed" if assessment["allowed"] else "Blocked"
+            block_reason = assessment["blockReason"]
+            charged_epsilon = 0.0
+            noisy_result = None
+
+            q_cur = db.execute(
+                """
+                INSERT INTO queries
+                (user_id, dataset_name, query_text, normalized_signature, operation_type, target_attribute,
+                 filter_predicate, cohort_size, status, block_reason, similarity_score, risk_score, risk_level,
+                 epsilon_cost, noisy_result_json, recommended_action)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    user_id,
+                    parsed.dataset,
+                    parsed.raw_text,
+                    parsed.normalized_signature,
+                    parsed.operation,
+                    parsed.attribute,
+                    json.dumps(parsed.filters),
+                    evaluated["cohortSize"],
+                    final_status,
+                    block_reason,
+                    assessment["similarityScore"],
+                    assessment["riskScore"],
+                    assessment["riskLevel"],
+                    0,
+                    assessment["recommendedAction"],
+                ),
+            )
+            query_id = int(q_cur.lastrowid)
+
+            for rel in assessment["relatedQueries"]:
+                db.execute(
+                    """
+                    INSERT INTO query_similarity
+                    (query_id, compared_query_id, lexical_similarity, structural_similarity, subset_overlap_score, composite_similarity, differencing_attack_flag)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        query_id,
+                        rel["comparedQueryId"],
+                        rel["lexicalSimilarity"],
+                        rel["structuralSimilarity"],
+                        rel["subsetOverlapScore"],
+                        rel["compositeSimilarity"],
+                        1 if rel["differencingFlag"] else 0,
+                    ),
+                )
+
+            if final_status == "Allowed":
+                budget_deduct = deduct_privacy_budget_atomic(
+                    db,
+                    user_id,
+                    query_id,
+                    parsed_epsilon,
+                    f"{parsed.operation}({parsed.attribute}) on {parsed.dataset}",
+                )
+                if not budget_deduct["ok"]:
+                    final_status = "Blocked"
+                    block_reason = budget_deduct["error"]
+                    db.execute(
+                        "UPDATE queries SET status = 'Blocked', block_reason = ?, epsilon_cost = 0 WHERE id = ?",
+                        (block_reason, query_id),
+                    )
+                else:
+                    charged_epsilon = parsed_epsilon
+                    noisy_result = compute_differentially_private_result(
+                        parsed.operation,
+                        parsed.attribute,
+                        evaluated["values"],
+                        parsed_epsilon,
+                    )
+                    db.execute(
+                        "UPDATE queries SET epsilon_cost = ?, noisy_result_json = ? WHERE id = ?",
+                        (charged_epsilon, json.dumps(noisy_result), query_id),
+                    )
+
+            if assessment["alert"]:
+                alert = assessment["alert"]
+                db.execute(
+                    """
+                    INSERT INTO leakage_alerts (user_id, query_id, alert_type, severity, description, recommended_action)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        query_id,
+                        alert["alertType"],
+                        alert["severity"],
+                        alert["description"],
+                        alert["recommendedAction"],
+                    ),
+                )
+
+            exec_ms = max(1, int((time.monotonic() - started_at) * 1000))
+            db.execute(
+                """
+                INSERT INTO query_history (query_id, user_id, event_type, execution_ms, details)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    query_id,
+                    user_id,
+                    "DP_QUERY_EXECUTED" if final_status == "Allowed" else "QUERY_BLOCKED",
+                    exec_ms,
+                    block_reason or "Differentially private result returned",
+                ),
+            )
+            append_audit_log(
+                db,
+                user_id=user_id,
+                query_id=query_id,
+                action="QUERY_ALLOWED_DP_EXECUTED" if final_status == "Allowed" else "QUERY_BLOCKED_LEAKAGE_POLICY",
+                details={
+                    "outcome": final_status,
+                    "riskLevel": assessment["riskLevel"],
+                    "riskScore": assessment["riskScore"],
+                    "similarityScore": assessment["similarityScore"],
+                    "epsilonCost": charged_epsilon,
+                    "targetAttribute": parsed.attribute,
+                    "ip": ctx.ip,
+                },
+            )
+            updated_budget = db.execute(
+                "SELECT total_epsilon, used_epsilon FROM privacy_budgets WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            return HttpResult(
+                200,
+                {
+                    "queryId": query_id,
+                    "status": final_status,
+                    "operation": parsed.operation,
+                    "attribute": parsed.attribute,
+                    "filters": parsed.filters,
+                    "similarityScore": assessment["similarityScore"],
+                    "riskScore": assessment["riskScore"],
+                    "riskLevel": assessment["riskLevel"],
+                    "epsilonCost": charged_epsilon,
+                    "blockReason": block_reason,
+                    "recommendedAction": assessment["recommendedAction"],
+                    "relatedQueries": assessment["relatedQueries"],
+                    "dpResult": noisy_result,
+                    "budget": {
+                        "totalEpsilon": updated_budget["total_epsilon"],
+                        "usedEpsilon": updated_budget["used_epsilon"],
+                        "remainingEpsilon": round(
+                            max(0.0, float(updated_budget["total_epsilon"]) - float(updated_budget["used_epsilon"])), 4
+                        ),
+                    },
+                    "executionMs": exec_ms,
+                },
+            )
+
+    if method == "GET" and path == "/api/queries/history":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        db = get_db()
+        user_id = ctx.auth["id"]
+        search = _get_query_param(ctx, "search", "").strip()
+        encoded_search = _get_query_param(ctx, "encodedSearch", "").strip()
+        if encoded_search and len(encoded_search) <= 2048:
+            try:
+                search = _decode_b64_utf8(encoded_search).strip()
+            except Exception:
+                pass
+        status = _get_query_param(ctx, "status", "ALL").strip()
+        risk = _get_query_param(ctx, "risk", "ALL").strip()
+        date_from = _get_query_param(ctx, "dateFrom", "").strip()
+        date_to = _get_query_param(ctx, "dateTo", "").strip()
+        try:
+            page = max(1, int(_get_query_param(ctx, "page", "1")))
+        except ValueError:
+            page = 1
+        try:
+            page_size = min(50, max(5, int(_get_query_param(ctx, "pageSize", "10"))))
+        except ValueError:
+            page_size = 10
+        offset = (page - 1) * page_size
+
+        where_parts = ["q.user_id = ?", "q.deleted_at IS NULL"]
+        params: list[Any] = [user_id]
+        if search:
+            where_parts.append("(q.query_text LIKE ? OR q.target_attribute LIKE ?)")
+            params.extend([f"%{search}%", f"%{search}%"])
+        if status in ("Allowed", "Blocked"):
+            where_parts.append("q.status = ?")
+            params.append(status)
+        if risk in ("Low", "Medium", "High", "Critical"):
+            where_parts.append("q.risk_level = ?")
+            params.append(risk)
+        if date_from:
+            where_parts.append("date(q.created_at) >= date(?)")
+            params.append(date_from)
+        if date_to:
+            where_parts.append("date(q.created_at) <= date(?)")
+            params.append(date_to)
+
+        where_sql = " AND ".join(where_parts)
+        total = db.execute(f"SELECT COUNT(*) as total FROM queries q WHERE {where_sql}", params).fetchone()["total"]
+        rows = db.execute(
+            f"""
+            SELECT q.id, q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
+                   q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
+                   q.noisy_result_json, q.recommended_action, q.created_at
+            FROM queries q
+            WHERE {where_sql}
+            ORDER BY q.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, page_size, offset],
+        ).fetchall()
+
+        return HttpResult(
+            200,
+            {
+                "total": total,
+                "page": page,
+                "pageSize": page_size,
+                "totalPages": max(1, (total + page_size - 1) // page_size),
+                "items": [
+                    {
+                        "id": r["id"],
+                        "datasetName": r["dataset_name"],
+                        "queryText": r["query_text"],
+                        "operationType": r["operation_type"],
+                        "targetAttribute": r["target_attribute"],
+                        "filters": json.loads(r["filter_predicate"] or "{}"),
+                        "status": r["status"],
+                        "blockReason": r["block_reason"],
+                        "similarityScore": r["similarity_score"],
+                        "riskScore": r["risk_score"],
+                        "riskLevel": r["risk_level"],
+                        "epsilonCost": r["epsilon_cost"],
+                        "dpResult": json.loads(r["noisy_result_json"]) if r["noisy_result_json"] else None,
+                        "recommendedAction": r["recommended_action"],
+                        "createdAt": r["created_at"],
+                    }
+                    for r in rows
+                ],
+            },
+        )
+
+    m_query_detail = re.fullmatch(r"/api/queries/(\d+)", path)
+    if method == "GET" and m_query_detail:
+        err = _require_auth(ctx)
+        if err:
+            return err
+        query_id = int(m_query_detail.group(1))
+        if query_id <= 0:
+            return HttpResult(400, {"error": "Invalid query ID."})
+        db = get_db()
+        row = db.execute(
+            """
+            SELECT id, dataset_name, query_text, operation_type, target_attribute, filter_predicate,
+                   status, block_reason, similarity_score, risk_score, risk_level, epsilon_cost,
+                   noisy_result_json, recommended_action, created_at
+            FROM queries
+            WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+            """,
+            (query_id, ctx.auth["id"]),
+        ).fetchone()
+        if not row:
+            return HttpResult(404, {"error": "Query not found."})
+
+        similarities = _row_dicts(
+            db.execute(
+                """
+                SELECT qs.compared_query_id,
+                       CASE WHEN q.deleted_at IS NULL THEN q.query_text ELSE '[Deleted from history by administrator]' END as query_text,
+                       q.status, qs.lexical_similarity, qs.structural_similarity,
+                       qs.subset_overlap_score, qs.composite_similarity, qs.differencing_attack_flag
+                FROM query_similarity qs
+                INNER JOIN queries q ON q.id = qs.compared_query_id
+                WHERE qs.query_id = ?
+                ORDER BY qs.composite_similarity DESC
+                """,
+                (query_id,),
+            ).fetchall()
+        )
+        return HttpResult(
+            200,
+            {
+                "query": {
+                    "id": row["id"],
+                    "datasetName": row["dataset_name"],
+                    "queryText": row["query_text"],
+                    "operationType": row["operation_type"],
+                    "targetAttribute": row["target_attribute"],
+                    "filters": json.loads(row["filter_predicate"] or "{}"),
+                    "status": row["status"],
+                    "blockReason": row["block_reason"],
+                    "similarityScore": row["similarity_score"],
+                    "riskScore": row["risk_score"],
+                    "riskLevel": row["risk_level"],
+                    "epsilonCost": row["epsilon_cost"],
+                    "dpResult": json.loads(row["noisy_result_json"]) if row["noisy_result_json"] else None,
+                    "recommendedAction": row["recommended_action"],
+                    "createdAt": row["created_at"],
+                },
+                "similarities": similarities,
+            },
+        )
+
+    # --- DASHBOARD ---
+    if method == "GET" and path == "/api/dashboard/summary":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        db = get_db()
+        user_id = ctx.auth["id"]
+        stats = db.execute(
+            """
+            SELECT COUNT(*) as totalQueries,
+                   COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) as allowedQueries,
+                   COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) as blockedQueries,
+                   COALESCE(ROUND(AVG(risk_score), 1), 0) as avgRiskScore,
+                   COALESCE(MAX(risk_score), 0) as peakRiskScore
+            FROM queries
+            WHERE user_id = ? AND deleted_at IS NULL
+            """,
+            (user_id,),
+        ).fetchone()
+        budget = db.execute(
+            "SELECT total_epsilon, used_epsilon FROM privacy_budgets WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        total_eps = float(budget["total_epsilon"]) if budget else 5.0
+        used_eps = float(budget["used_epsilon"]) if budget else 0.0
+        remaining_eps = round(max(0.0, total_eps - used_eps), 4)
+        consumption_pct = round((used_eps / total_eps) * 100, 1) if total_eps > 0 else 0.0
+
+        unread_alerts = db.execute(
+            "SELECT COUNT(*) as cnt FROM leakage_alerts WHERE user_id = ? AND is_read = 0", (user_id,)
+        ).fetchone()["cnt"]
+
+        daily_activity = _row_dicts(
+            db.execute(
+                """
+                SELECT date(created_at) as day,
+                       COUNT(*) as total,
+                       COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) as allowed,
+                       COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) as blocked,
+                       COALESCE(ROUND(AVG(risk_score), 1), 0) as avgRisk
+                FROM queries
+                WHERE user_id = ? AND deleted_at IS NULL
+                GROUP BY date(created_at)
+                ORDER BY day ASC
+                LIMIT 14
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+        risk_trends = _row_dicts(
+            db.execute(
+                """
+                SELECT id, risk_score as riskScore, similarity_score as similarityScore, status, created_at as createdAt
+                FROM queries
+                WHERE user_id = ? AND deleted_at IS NULL
+                ORDER BY id DESC
+                LIMIT 16
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+        risk_trends.reverse()
+
+        recent_queries = _row_dicts(
+            db.execute(
+                """
+                SELECT id, query_text as queryText, status, risk_level as riskLevel, risk_score as riskScore,
+                       similarity_score as similarityScore, epsilon_cost as epsilonCost, created_at as createdAt
+                FROM queries
+                WHERE user_id = ? AND deleted_at IS NULL
+                ORDER BY id DESC
+                LIMIT 8
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+        recent_alerts = _row_dicts(
+            db.execute(
+                """
+                SELECT id, query_id as queryId, alert_type as alertType, severity, description,
+                       recommended_action as recommendedAction, is_read as isRead, created_at as createdAt
+                FROM leakage_alerts
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT 5
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+        return HttpResult(
+            200,
+            {
+                "kpis": {
+                    "totalQueries": stats["totalQueries"],
+                    "allowedQueries": stats["allowedQueries"],
+                    "blockedQueries": stats["blockedQueries"],
+                    "avgRiskScore": stats["avgRiskScore"],
+                    "peakRiskScore": stats["peakRiskScore"],
+                    "totalEpsilon": total_eps,
+                    "usedEpsilon": used_eps,
+                    "remainingEpsilon": remaining_eps,
+                    "consumptionPct": consumption_pct,
+                    "unreadAlertCount": unread_alerts,
+                },
+                "charts": {"dailyActivity": daily_activity, "riskTrends": risk_trends},
+                "recentQueries": recent_queries,
+                "recentAlerts": recent_alerts,
+            },
+        )
+
+    # --- PRIVACY BUDGET ---
+    if method == "GET" and path == "/api/privacy/budget":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        db = get_db()
+        user_id = ctx.auth["id"]
+        budget = db.execute(
+            "SELECT total_epsilon, used_epsilon, max_query_epsilon, updated_at FROM privacy_budgets WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if not budget:
+            return HttpResult(404, {"error": "Privacy budget record not found."})
+
+        total_eps = float(budget["total_epsilon"])
+        used_eps = float(budget["used_epsilon"])
+        remaining = round(max(0.0, total_eps - used_eps), 4)
+        consumption_pct = round((used_eps / total_eps) * 100, 1) if total_eps > 0 else 0.0
+
+        transactions = _row_dicts(
+            db.execute(
+                """
+                SELECT t.id, t.query_id as queryId, t.epsilon_delta as epsilonDelta,
+                       t.balance_before as balanceBefore, t.balance_after as balanceAfter,
+                       t.reason, t.created_at as createdAt,
+                       CASE WHEN q.deleted_at IS NULL THEN q.query_text ELSE NULL END as queryText
+                FROM privacy_budget_transactions t
+                LEFT JOIN queries q ON q.id = t.query_id
+                WHERE t.user_id = ?
+                ORDER BY t.id DESC
+                LIMIT 50
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+        return HttpResult(
+            200,
+            {
+                "budget": {
+                    "totalEpsilon": total_eps,
+                    "usedEpsilon": used_eps,
+                    "remainingEpsilon": remaining,
+                    "consumptionPct": consumption_pct,
+                    "maxQueryEpsilon": budget["max_query_epsilon"],
+                    "updatedAt": budget["updated_at"],
+                },
+                "transactions": transactions,
+            },
+        )
+
+    # --- ALERTS ---
+    if method == "GET" and path == "/api/alerts":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        db = get_db()
+        alerts = _row_dicts(
+            db.execute(
+                """
+                SELECT id, query_id as queryId, alert_type as alertType, severity, description,
+                       recommended_action as recommendedAction, is_read as isRead, created_at as createdAt
+                FROM leakage_alerts
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT 60
+                """,
+                (ctx.auth["id"],),
+            ).fetchall()
+        )
+        return HttpResult(200, {"alerts": alerts})
+
+    if method == "POST" and path == "/api/alerts/read-all":
+        err = _require_auth(ctx)
+        if err:
+            return err
+        with db_write_lock() as db:
+            db.execute("UPDATE leakage_alerts SET is_read = 1 WHERE user_id = ? AND is_read = 0", (ctx.auth["id"],))
+        return HttpResult(200, {"ok": True})
+
+    m_alert_read = re.fullmatch(r"/api/alerts/(\d+)/read", path)
+    if method in ("PATCH", "POST") and m_alert_read:
+        err = _require_auth(ctx)
+        if err:
+            return err
+        alert_id = int(m_alert_read.group(1))
+        if alert_id <= 0:
+            return HttpResult(400, {"error": "Invalid alert ID."})
+        with db_write_lock() as db:
+            cur = db.execute(
+                "UPDATE leakage_alerts SET is_read = 1 WHERE id = ? AND user_id = ?",
+                (alert_id, ctx.auth["id"]),
+            )
+            if cur.rowcount == 0:
+                return HttpResult(404, {"error": "Alert not found."})
+        return HttpResult(200, {"ok": True})
+
+    # --- ADMIN ROUTES ---
+    if path.startswith("/api/admin/"):
+        err = _require_admin(ctx)
+        if err:
+            return err
+
+        if method == "GET" and path == "/api/admin/overview":
+            db = get_db()
+            user_stats = db.execute(
+                """
+                SELECT COUNT(*) as totalUsers,
+                       COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) as activeUsers
+                FROM users
+                """
+            ).fetchone()
+            query_stats = db.execute(
+                """
+                SELECT COUNT(*) as totalQueries,
+                       COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) as allowedQueries,
+                       COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) as blockedQueries
+                FROM queries
+                WHERE deleted_at IS NULL
+                """
+            ).fetchone()
+            alert_cnt = db.execute("SELECT COUNT(*) as alertCount FROM leakage_alerts").fetchone()["alertCount"]
+            budget_stats = db.execute(
+                """
+                SELECT COALESCE(SUM(total_epsilon), 0) as totalAllocated,
+                       COALESCE(SUM(used_epsilon), 0) as totalConsumed
+                FROM privacy_budgets
+                """
+            ).fetchone()
+            users = _row_dicts(
+                db.execute(
+                    """
+                    SELECT u.id, u.full_name as fullName, u.email, r.name as role, u.auth_provider as authProvider,
+                           u.is_active as isActive, u.email_verified as emailVerified, u.created_at as createdAt,
+                           pb.total_epsilon as totalEpsilon, pb.used_epsilon as usedEpsilon,
+                           (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.deleted_at IS NULL) as queryCount,
+                           (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.status = 'Blocked' AND q.deleted_at IS NULL) as blockedCount
+                    FROM users u
+                    INNER JOIN roles r ON r.id = u.role_id
+                    LEFT JOIN privacy_budgets pb ON pb.user_id = u.id
+                    ORDER BY u.id ASC
+                    """
+                ).fetchall()
+            )
+            recent_activity = _row_dicts(
+                db.execute(
+                    """
+                    SELECT q.id, u.email as userEmail, q.dataset_name as datasetName, q.operation_type as operationType,
+                           q.target_attribute as targetAttribute, q.status, q.similarity_score as similarityScore,
+                           q.risk_score as riskScore, q.risk_level as riskLevel, q.epsilon_cost as epsilonCost,
+                           q.block_reason as blockReason, q.created_at as createdAt
+                    FROM queries q
+                    INNER JOIN users u ON u.id = q.user_id
+                    WHERE q.deleted_at IS NULL
+                    ORDER BY q.id DESC
+                    LIMIT 40
+                    """
+                ).fetchall()
+            )
+            recent_alerts = _row_dicts(
+                db.execute(
+                    """
+                    SELECT a.id, u.email as userEmail, a.query_id as queryId, a.alert_type as alertType,
+                           a.severity, a.description, a.recommended_action as recommendedAction, a.created_at as createdAt
+                    FROM leakage_alerts a
+                    INNER JOIN users u ON u.id = a.user_id
+                    ORDER BY a.id DESC
+                    LIMIT 30
+                    """
+                ).fetchall()
+            )
+            passcode_requests = _row_dicts(
+                db.execute(
+                    """
+                    SELECT pr.id, pr.user_id as userId, u.email as userEmail, u.full_name as userName, r.name as role,
+                           pr.reason, pr.created_at as createdAt
+                    FROM passcode_reset_requests pr
+                    INNER JOIN users u ON u.id = pr.user_id
+                    INNER JOIN roles r ON r.id = u.role_id
+                    WHERE pr.status = 'Pending'
+                    ORDER BY pr.id DESC
+                    LIMIT 30
+                    """
+                ).fetchall()
+            )
+            return HttpResult(
+                200,
+                {
+                    "kpis": {
+                        "totalUsers": user_stats["totalUsers"],
+                        "activeUsers": user_stats["activeUsers"],
+                        "totalQueries": query_stats["totalQueries"],
+                        "allowedQueries": query_stats["allowedQueries"],
+                        "blockedQueries": query_stats["blockedQueries"],
+                        "detectedLeakageAttempts": query_stats["blockedQueries"],
+                        "totalEpsilonAllocated": round(float(budget_stats["totalAllocated"]), 2),
+                        "totalEpsilonConsumed": round(float(budget_stats["totalConsumed"]), 4),
+                        "securityAlertCount": alert_cnt,
+                    },
+                    "users": users,
+                    "recentActivity": recent_activity,
+                    "recentAlerts": recent_alerts,
+                    "passcodeRequests": passcode_requests,
+                },
+            )
+
+        m_user_status = re.fullmatch(r"/api/admin/users/(\d+)/status", path)
+        if method == "PATCH" and m_user_status:
+            target_id = int(m_user_status.group(1))
+            is_active = body.get("isActive")
+            if target_id <= 0 or not isinstance(is_active, bool):
+                return HttpResult(400, {"error": "Valid user ID and boolean isActive are required."})
+            if target_id == ctx.auth["id"] and not is_active:
+                return HttpResult(400, {"error": "Administrators cannot deactivate their own active session account."})
+            with db_write_lock() as db:
+                cur = db.execute(
+                    "UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ?",
+                    (1 if is_active else 0, target_id),
+                )
+                if cur.rowcount == 0:
+                    return HttpResult(404, {"error": "User not found."})
+                if not is_active:
+                    db.execute(
+                        "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL",
+                        (target_id,),
+                    )
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_USER_ACTIVATED" if is_active else "ADMIN_USER_DEACTIVATED",
+                    details={"outcome": "Updated", "targetUserId": target_id, "ip": ctx.ip},
+                )
+            return HttpResult(200, {"ok": True})
+
+        m_user_role = re.fullmatch(r"/api/admin/users/(\d+)/role", path)
+        if method == "PATCH" and m_user_role:
+            target_id = int(m_user_role.group(1))
+            role = body.get("role")
+            if target_id <= 0 or role not in ("Admin", "User"):
+                return HttpResult(400, {"error": 'Valid user ID and role ("Admin" or "User") are required.'})
+            if target_id == ctx.auth["id"] and role != "Admin":
+                return HttpResult(400, {"error": "Administrators cannot demote themselves while signed in."})
+            with db_write_lock() as db:
+                role_row = db.execute("SELECT id FROM roles WHERE name = ?", (role,)).fetchone()
+                if not role_row:
+                    return HttpResult(400, {"error": "Role not found."})
+                cur = db.execute(
+                    "UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ?",
+                    (role_row["id"], target_id),
+                )
+                if cur.rowcount == 0:
+                    return HttpResult(404, {"error": "User not found."})
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_ROLE_ASSIGNED",
+                    details={"outcome": "Updated", "targetUserId": target_id, "newRole": role, "ip": ctx.ip},
+                )
+            return HttpResult(200, {"ok": True})
+
+        m_user_budget = re.fullmatch(r"/api/admin/users/(\d+)/budget", path)
+        if method == "PATCH" and m_user_budget:
+            target_id = int(m_user_budget.group(1))
+            try:
+                val = float(body.get("totalEpsilon"))
+            except (TypeError, ValueError):
+                val = float("nan")
+            if target_id <= 0 or not (1.0 <= val <= 50.0):
+                return HttpResult(400, {"error": "Total epsilon budget must be between 1.0 and 50.0."})
+            with db_write_lock() as db:
+                current = db.execute(
+                    "SELECT total_epsilon, used_epsilon FROM privacy_budgets WHERE user_id = ?",
+                    (target_id,),
+                ).fetchone()
+                if not current:
+                    return HttpResult(404, {"error": "Privacy budget record not found."})
+                if val < float(current["used_epsilon"]):
+                    return HttpResult(
+                        400,
+                        {"error": f"Total budget cannot be less than already consumed epsilon ({current['used_epsilon']})."},
+                    )
+                db.execute(
+                    "UPDATE privacy_budgets SET total_epsilon = ?, updated_at = datetime('now') WHERE user_id = ?",
+                    (val, target_id),
+                )
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_PRIVACY_BUDGET_ADJUSTED",
+                    details={"outcome": "Updated", "targetUserId": target_id, "newTotalEpsilon": val, "ip": ctx.ip},
+                )
+            return HttpResult(200, {"ok": True})
+
+        m_user_passcode = re.fullmatch(r"/api/admin/users/(\d+)/passcode", path)
+        if method == "POST" and m_user_passcode:
+            target_id = int(m_user_passcode.group(1))
+            new_passcode = body.get("newPasscode")
+            if target_id <= 0:
+                return HttpResult(400, {"error": "Valid user ID is required."})
+            pw_err = _password_strength_error(new_passcode, "Passcode")
+            if pw_err:
+                return HttpResult(400, {"error": pw_err})
+
+            with db_write_lock() as db:
+                target = db.execute("SELECT id, email FROM users WHERE id = ?", (target_id,)).fetchone()
+                if not target:
+                    return HttpResult(404, {"error": "User not found."})
+                next_hash = hash_password(new_passcode)
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    db.execute(
+                        "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?",
+                        (next_hash, target_id),
+                    )
+                    if target_id != ctx.auth["id"]:
+                        db.execute(
+                            "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL",
+                            (target_id,),
+                        )
+                    db.execute(
+                        """
+                        UPDATE passcode_reset_requests
+                        SET status = 'Resolved', resolved_by = ?, resolved_at = datetime('now')
+                        WHERE user_id = ? AND status = 'Pending'
+                        """,
+                        (ctx.auth["id"], target_id),
+                    )
+                    append_audit_log(
+                        db,
+                        user_id=ctx.auth["id"],
+                        action="ADMIN_USER_PASSCODE_CHANGED",
+                        details={"outcome": "Updated", "targetUserId": target_id, "targetEmail": target["email"], "ip": ctx.ip},
+                    )
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
+                return HttpResult(200, {"ok": True, "message": f"Passcode updated for {target['email']}."})
+
+        m_dismiss = re.fullmatch(r"/api/admin/passcode-requests/(\d+)/dismiss", path)
+        if method == "POST" and m_dismiss:
+            req_id = int(m_dismiss.group(1))
+            if req_id <= 0:
+                return HttpResult(400, {"error": "Valid request ID is required."})
+            with db_write_lock() as db:
+                cur = db.execute(
+                    """
+                    UPDATE passcode_reset_requests
+                    SET status = 'Dismissed', resolved_by = ?, resolved_at = datetime('now')
+                    WHERE id = ? AND status = 'Pending'
+                    """,
+                    (ctx.auth["id"], req_id),
+                )
+                if cur.rowcount == 0:
+                    return HttpResult(404, {"error": "Pending passcode reset request not found."})
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_PASSCODE_REQUEST_DISMISSED",
+                    details={"outcome": "Dismissed", "requestId": req_id, "ip": ctx.ip},
+                )
+            return HttpResult(200, {"ok": True})
+
+        if method == "GET" and path == "/api/admin/settings/admin-passcode":
+            db = get_db()
+            row = db.execute(
+                "SELECT updated_at FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'"
+            ).fetchone()
+            return HttpResult(
+                200,
+                {
+                    "envPasscodeActive": bool((os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()),
+                    "dbPasscodeSet": bool(row),
+                    "updatedAt": row["updated_at"] if row else None,
+                },
+            )
+
+        if method == "POST" and path == "/api/admin/settings/admin-passcode":
+            new_passcode = body.get("newPasscode")
+            if not isinstance(new_passcode, str) or len(new_passcode.strip()) < 8:
+                return HttpResult(400, {"error": "Server Admin Passcode must be at least 8 characters long."})
+            with db_write_lock() as db:
+                passcode_hash = hash_password(new_passcode.strip())
+                db.execute(
+                    """
+                    INSERT INTO system_settings (setting_key, setting_value, updated_at)
+                    VALUES ('admin_setup_passcode_hash', ?, datetime('now'))
+                    ON CONFLICT(setting_key) DO UPDATE SET
+                      setting_value = excluded.setting_value,
+                      updated_at = datetime('now')
+                    """,
+                    (passcode_hash,),
+                )
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_SETUP_PASSCODE_UPDATED",
+                    details={"outcome": "Updated", "ip": ctx.ip},
+                )
+            return HttpResult(
+                200,
+                {
+                    "ok": True,
+                    "envPasscodeActive": bool((os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()),
+                    "dbPasscodeSet": True,
+                    "message": "Server Admin Passcode updated. The new passcode is now active.",
+                },
+            )
+
+        if method == "GET" and path == "/api/admin/audit-logs":
+            db = get_db()
+            logs = get_sanitized_audit_logs(db, 100)
+            verification = verify_audit_hash_chain(db)
+            return HttpResult(200, {"logs": logs, "verification": verification})
+
+        if method == "POST" and path == "/api/admin/audit-logs/verify":
+            with db_write_lock() as db:
+                verification = verify_audit_hash_chain(db)
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="AUDIT_INTEGRITY_VERIFICATION",
+                    details={
+                        "outcome": "Verified" if verification["valid"] else "TamperDetected",
+                        "verifiedRecords": verification["verifiedRecords"],
+                        "ip": ctx.ip,
+                    },
+                )
+            return HttpResult(200, {"verification": verification})
+
+        if method == "GET" and path == "/api/admin/report":
+            with db_write_lock() as db:
+                verification = verify_audit_hash_chain(db)
+                overview = dict(
+                    db.execute(
+                        """
+                        SELECT COUNT(*) as totalQueries,
+                               COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) as allowedQueries,
+                               COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) as blockedQueries,
+                               COALESCE(ROUND(AVG(risk_score), 2), 0) as meanRiskScore
+                        FROM queries
+                        WHERE deleted_at IS NULL
+                        """
+                    ).fetchone()
+                )
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_REPORT_EXPORTED",
+                    details={"outcome": "Exported", "ip": ctx.ip},
+                )
+            return HttpResult(
+                200,
+                {
+                    "generatedAt": _iso_utc(datetime.now(timezone.utc)),
+                    "system": "Leak Lock — Differential Privacy & Leakage Detection",
+                    "auditIntegrity": verification,
+                    "metrics": overview,
+                },
+            )
+
+        if method == "GET" and path == "/api/admin/queries/history":
+            db = get_db()
+            search = _get_query_param(ctx, "search", "").strip()
+            encoded_search = _get_query_param(ctx, "encodedSearch", "").strip()
+            if encoded_search and len(encoded_search) <= 2048:
+                try:
+                    search = _decode_b64_utf8(encoded_search).strip()
+                except Exception:
+                    pass
+            status = _get_query_param(ctx, "status", "ALL").strip()
+            risk = _get_query_param(ctx, "risk", "ALL").strip()
+            date_from = _get_query_param(ctx, "dateFrom", "").strip()
+            date_to = _get_query_param(ctx, "dateTo", "").strip()
+            try:
+                page = max(1, int(_get_query_param(ctx, "page", "1")))
+            except ValueError:
+                page = 1
+            try:
+                page_size = min(50, max(5, int(_get_query_param(ctx, "pageSize", "10"))))
+            except ValueError:
+                page_size = 10
+            offset = (page - 1) * page_size
+
+            where_parts = ["q.deleted_at IS NULL"]
+            params: list[Any] = []
+            if search:
+                where_parts.append(
+                    "(q.query_text LIKE ? OR q.target_attribute LIKE ? OR u.email LIKE ? OR u.full_name LIKE ?)"
+                )
+                params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"])
+            if status in ("Allowed", "Blocked"):
+                where_parts.append("q.status = ?")
+                params.append(status)
+            if risk in ("Low", "Medium", "High", "Critical"):
+                where_parts.append("q.risk_level = ?")
+                params.append(risk)
+            if date_from:
+                where_parts.append("date(q.created_at) >= date(?)")
+                params.append(date_from)
+            if date_to:
+                where_parts.append("date(q.created_at) <= date(?)")
+                params.append(date_to)
+
+            where_sql = " AND ".join(where_parts)
+            total = db.execute(
+                f"""
+                SELECT COUNT(*) as total
+                FROM queries q
+                INNER JOIN users u ON u.id = q.user_id
+                WHERE {where_sql}
+                """,
+                params,
+            ).fetchone()["total"]
+
+            rows = db.execute(
+                f"""
+                SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name,
+                       q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
+                       q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
+                       q.noisy_result_json, q.recommended_action, q.created_at
+                FROM queries q
+                INNER JOIN users u ON u.id = q.user_id
+                WHERE {where_sql}
+                ORDER BY q.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, page_size, offset],
+            ).fetchall()
+
+            items = []
+            for r in rows:
+                is_own = int(r["user_id"]) == ctx.auth["id"]
+                items.append(
+                    {
+                        "id": r["id"],
+                        "userId": r["user_id"],
+                        "userEmail": r["user_email"],
+                        "userName": r["user_name"],
+                        "datasetName": r["dataset_name"],
+                        "queryText": r["query_text"],
+                        "operationType": r["operation_type"],
+                        "targetAttribute": r["target_attribute"],
+                        "filters": json.loads(r["filter_predicate"] or "{}"),
+                        "status": r["status"],
+                        "blockReason": r["block_reason"],
+                        "similarityScore": r["similarity_score"],
+                        "riskScore": r["risk_score"],
+                        "riskLevel": r["risk_level"],
+                        "epsilonCost": r["epsilon_cost"],
+                        "dpResult": json.loads(r["noisy_result_json"]) if is_own and r["noisy_result_json"] else None,
+                        "sensitiveResultRedacted": (not is_own) and bool(r["noisy_result_json"]),
+                        "recommendedAction": r["recommended_action"],
+                        "createdAt": r["created_at"],
+                    }
+                )
+            return HttpResult(
+                200,
+                {
+                    "total": total,
+                    "page": page,
+                    "pageSize": page_size,
+                    "totalPages": max(1, (total + page_size - 1) // page_size),
+                    "items": items,
+                },
+            )
+
+        if method == "POST" and path == "/api/admin/queries/delete-batch":
+            ids = body.get("ids")
+            if not isinstance(ids, list) or len(ids) == 0 or len(ids) > 100:
+                return HttpResult(400, {"error": "Provide between 1 and 100 query IDs to delete."})
+            normalized_ids: list[int] = []
+            seen: set[int] = set()
+            for val in ids:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val or int(val) <= 0:
+                    return HttpResult(400, {"error": "All query IDs must be valid positive integers."})
+                iv = int(val)
+                if iv not in seen:
+                    seen.add(iv)
+                    normalized_ids.append(iv)
+
+            with db_write_lock() as db:
+                placeholders = ", ".join("?" for _ in normalized_ids)
+                existing = db.execute(
+                    f"SELECT id FROM queries WHERE id IN ({placeholders}) AND deleted_at IS NULL",
+                    normalized_ids,
+                ).fetchall()
+                if not existing:
+                    return HttpResult(404, {"error": "No matching active query history records found."})
+                active_ids = [int(r["id"]) for r in existing]
+                active_ph = ", ".join("?" for _ in active_ids)
+
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    db.execute(
+                        f"""
+                        UPDATE queries
+                        SET deleted_at = datetime('now'), deleted_by = ?, noisy_result_json = NULL
+                        WHERE id IN ({active_ph})
+                        """,
+                        [ctx.auth["id"], *active_ids],
+                    )
+                    db.execute(f"DELETE FROM query_history WHERE query_id IN ({active_ph})", active_ids)
+                    append_audit_log(
+                        db,
+                        user_id=ctx.auth["id"],
+                        action="ADMIN_QUERY_HISTORY_BATCH_DELETED",
+                        details={
+                            "outcome": "Deleted",
+                            "deletedCount": len(active_ids),
+                            "deletedQueryIds": active_ids,
+                            "ip": ctx.ip,
+                        },
+                    )
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
+                return HttpResult(200, {"ok": True, "deletedCount": len(active_ids), "deletedIds": active_ids})
+
+        m_admin_q_del = re.fullmatch(r"/api/admin/queries/(\d+)(?:/delete)?", path)
+        if m_admin_q_del and (
+            (method == "DELETE" and not path.endswith("/delete"))
+            or (method == "POST" and path.endswith("/delete"))
+        ):
+            query_id = int(m_admin_q_del.group(1))
+            if query_id <= 0:
+                return HttpResult(400, {"error": "Invalid query ID."})
+            with db_write_lock() as db:
+                row = db.execute(
+                    "SELECT id, user_id, status FROM queries WHERE id = ? AND deleted_at IS NULL",
+                    (query_id,),
+                ).fetchone()
+                if not row:
+                    return HttpResult(404, {"error": "Query history record not found."})
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    db.execute(
+                        """
+                        UPDATE queries
+                        SET deleted_at = datetime('now'), deleted_by = ?, noisy_result_json = NULL
+                        WHERE id = ? AND deleted_at IS NULL
+                        """,
+                        (ctx.auth["id"], query_id),
+                    )
+                    db.execute("DELETE FROM query_history WHERE query_id = ?", (query_id,))
+                    append_audit_log(
+                        db,
+                        user_id=ctx.auth["id"],
+                        query_id=query_id,
+                        action="ADMIN_QUERY_HISTORY_DELETED",
+                        details={
+                            "outcome": "Deleted",
+                            "targetUserId": row["user_id"],
+                            "previousStatus": row["status"],
+                            "ip": ctx.ip,
+                        },
+                    )
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
+                return HttpResult(200, {"ok": True, "deletedId": query_id})
+
+        m_admin_q_detail = re.fullmatch(r"/api/admin/queries/(\d+)", path)
+        if method == "GET" and m_admin_q_detail:
+            query_id = int(m_admin_q_detail.group(1))
+            if query_id <= 0:
+                return HttpResult(400, {"error": "Invalid query ID."})
+            db = get_db()
+            row = db.execute(
+                """
+                SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name,
+                       q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
+                       q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
+                       q.noisy_result_json, q.recommended_action, q.created_at
+                FROM queries q
+                INNER JOIN users u ON u.id = q.user_id
+                WHERE q.id = ? AND q.deleted_at IS NULL
+                """,
+                (query_id,),
+            ).fetchone()
+            if not row:
+                return HttpResult(404, {"error": "Query not found."})
+
+            is_own = int(row["user_id"]) == ctx.auth["id"]
+            similarities = _row_dicts(
+                db.execute(
+                    """
+                    SELECT qs.compared_query_id,
+                           CASE WHEN q.deleted_at IS NULL THEN q.query_text ELSE '[Deleted from history by administrator]' END as query_text,
+                           q.status, qs.lexical_similarity, qs.structural_similarity,
+                           qs.subset_overlap_score, qs.composite_similarity, qs.differencing_attack_flag
+                    FROM query_similarity qs
+                    INNER JOIN queries q ON q.id = qs.compared_query_id
+                    WHERE qs.query_id = ?
+                    ORDER BY qs.composite_similarity DESC
+                    """,
+                    (query_id,),
+                ).fetchall()
+            )
+            return HttpResult(
+                200,
+                {
+                    "query": {
+                        "id": row["id"],
+                        "userId": row["user_id"],
+                        "userEmail": row["user_email"],
+                        "userName": row["user_name"],
+                        "datasetName": row["dataset_name"],
+                        "queryText": row["query_text"],
+                        "operationType": row["operation_type"],
+                        "targetAttribute": row["target_attribute"],
+                        "filters": json.loads(row["filter_predicate"] or "{}"),
+                        "status": row["status"],
+                        "blockReason": row["block_reason"],
+                        "similarityScore": row["similarity_score"],
+                        "riskScore": row["risk_score"],
+                        "riskLevel": row["risk_level"],
+                        "epsilonCost": row["epsilon_cost"],
+                        "dpResult": json.loads(row["noisy_result_json"]) if is_own and row["noisy_result_json"] else None,
+                        "sensitiveResultRedacted": (not is_own) and bool(row["noisy_result_json"]),
+                        "recommendedAction": row["recommended_action"],
+                        "createdAt": row["created_at"],
+                    },
+                    "similarities": similarities,
+                },
+            )
+
+    return HttpResult(404, {"error": "API endpoint not found."})

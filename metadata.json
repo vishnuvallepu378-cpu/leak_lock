@@ -1,0 +1,8 @@
+{
+  "name": "Remix Leak Lock",
+  "description": "Privacy-preserving framework for cumulative information leakage detection and differential privacy control in repeated query systems.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
