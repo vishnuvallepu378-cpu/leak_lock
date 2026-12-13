@@ -38,17 +38,18 @@ def analyze_query_similarity(
     user_id: int,
     current_query: ParsedAnalyticalQuery,
     current_row_ids: list[int],
+    dataset_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     prior_rows = db.execute(
         """
         SELECT id, query_text, normalized_signature, operation_type, target_attribute,
                filter_predicate, cohort_size, status, created_at
         FROM queries
-        WHERE user_id = ? AND deleted_at IS NULL
+        WHERE user_id = ? AND dataset_name = ? AND deleted_at IS NULL
         ORDER BY id DESC
         LIMIT 40
         """,
-        (user_id,),
+        (user_id, current_query.dataset),
     ).fetchall()
 
     current_tokens = _tokenize_query(current_query.raw_text)
@@ -64,9 +65,13 @@ def analyze_query_similarity(
 
     for prior in prior_rows:
         prior_filters = json.loads(prior["filter_predicate"] or "{}")
-        prior_parsed_res = parse_and_validate_analytical_query(prior["query_text"])
+        prior_parsed_res = parse_and_validate_analytical_query(
+            prior["query_text"], dataset_schemas=dataset_schemas
+        )
         prior_row_ids = (
-            evaluate_cohort_and_values(db, prior_parsed_res["parsed"])["rowIds"]
+            evaluate_cohort_and_values(
+                db, prior_parsed_res["parsed"], dataset_schemas=dataset_schemas
+            )["rowIds"]
             if prior_parsed_res["ok"]
             else []
         )

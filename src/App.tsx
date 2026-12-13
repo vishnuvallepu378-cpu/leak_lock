@@ -22,6 +22,7 @@ export default function App() {
   const [summary, setSummary] = useState<DashboardSummaryResponse | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
+  const [historyUserId, setHistoryUserId] = useState<number | null>(null);
 
   useEffect(() => {
     const existingToken = getAuthToken();
@@ -112,7 +113,10 @@ export default function App() {
         unreadAlerts={unreadAlerts}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
-        onSelectTab={setActiveTab}
+        onSelectTab={(nextTab) => {
+          if (nextTab === 'history') setHistoryUserId(null);
+          setActiveTab(nextTab);
+        }}
         onLogout={handleLogout}
       />
 
@@ -161,7 +165,11 @@ export default function App() {
           )}
 
           {activeTab === 'history' && (
-            <QueryHistory user={user} onDataChanged={loadSummary} />
+            <QueryHistory
+              user={user}
+              initialUserId={historyUserId}
+              onDataChanged={loadSummary}
+            />
           )}
 
           {activeTab === 'privacy' && <PrivacyBudgetView />}
@@ -180,7 +188,10 @@ export default function App() {
             <AdminDashboard
               currentUser={user}
               onBudgetChanged={loadSummary}
-              onOpenFullHistory={() => setActiveTab('history')}
+              onOpenFullHistory={(targetUserId?: number) => {
+                setHistoryUserId(targetUserId ?? null);
+                setActiveTab('history');
+              }}
             />
           )}
         </main>

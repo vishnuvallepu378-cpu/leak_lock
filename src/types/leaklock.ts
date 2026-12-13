@@ -30,6 +30,8 @@ export interface AuthConfig {
   hasAdminAccount: boolean;
   adminPasscodeConfigured: boolean;
   globalAdminPasscodeConfigured?: boolean;
+  adminPasscodeInvalid?: boolean;
+  emailResetConfigured?: boolean;
   branches?: string[];
   branchPasscodesConfigured?: Record<string, boolean>;
 }
@@ -43,7 +45,7 @@ export interface BranchPasscodeStatus {
 export interface DatabaseConnectionItem {
   id: number;
   name: string;
-  engine: 'sqlite' | 'sqlite-memory' | 'tcp';
+  engine: 'sqlite' | 'sqlite-memory' | 'tcp' | 'website';
   connectionTarget: string;
   branch: string;
   status: string;
@@ -106,6 +108,7 @@ export interface BudgetSnapshot {
 
 export interface QuerySubmitResponse {
   queryId: number;
+  dataset?: string;
   status: QueryStatus;
   operation?: string;
   attribute?: string;
@@ -120,6 +123,29 @@ export interface QuerySubmitResponse {
   dpResult: DpResult | null;
   budget: BudgetSnapshot;
   executionMs: number;
+}
+
+export interface DatasetSchemaInfo {
+  id: number | null;
+  tableName: string;
+  displayName: string;
+  sourceType: 'builtin' | 'website' | 'paste' | string;
+  sourceUrl: string | null;
+  format: string;
+  rowCount: number;
+  attributes: Array<{
+    name: string;
+    label: string;
+    unit: string;
+    bounds: [number, number];
+  }>;
+  filters: Record<string, string[]>;
+  presets: Array<{
+    label: string;
+    query: string;
+    epsilonCost: number;
+  }>;
+  lastSyncedAt?: string | null;
 }
 
 export interface SchemaInfoResponse {
@@ -137,6 +163,7 @@ export interface SchemaInfoResponse {
     query: string;
     epsilonCost: number;
   }>;
+  datasets?: DatasetSchemaInfo[];
 }
 
 export interface QueryHistoryItem {
@@ -168,6 +195,13 @@ export interface QueryHistoryResponse {
   pageSize: number;
   totalPages: number;
   branches?: string[];
+  users?: Array<{
+    id: number;
+    fullName: string;
+    email: string;
+    branch: string;
+    role: UserRole;
+  }>;
   items: QueryHistoryItem[];
 }
 
@@ -266,6 +300,16 @@ export interface PasscodeResetRequestItem {
   createdAt: string;
 }
 
+export interface EmailDispatchLogItem {
+  id: number;
+  recipientEmail: string;
+  subject: string;
+  provider: string;
+  status: string;
+  errorDetail: string | null;
+  createdAt: string;
+}
+
 export interface AdminOverviewResponse {
   kpis: {
     totalUsers: number;
@@ -279,6 +323,13 @@ export interface AdminOverviewResponse {
     securityAlertCount: number;
   };
   branches?: string[];
+  smtpStatus?: {
+    configured: boolean;
+    host: string | null;
+    port: number;
+    fromAddress: string;
+  };
+  emailDispatchLogs?: EmailDispatchLogItem[];
   users: AdminUserSummary[];
   recentActivity: Array<{
     id: number;
@@ -329,4 +380,39 @@ export interface AuditLogEntry {
   currentHash: string;
   encryptedEnvelopePreview: string;
   summary: Record<string, unknown>;
+}
+
+export interface AdminUserDossierResponse {
+  user: AuthUser & {
+    updatedAt: string;
+    activeSessions: number;
+    lastActiveAt: string;
+    lastIp: string | null;
+  };
+  kpis: {
+    totalQueries: number;
+    allowedQueries: number;
+    blockedQueries: number;
+    avgRiskScore: number;
+    peakRiskScore: number;
+    unreadAlertCount: number;
+    totalAlertCount: number;
+    datasetCount: number;
+  };
+  budget: Required<BudgetSnapshot>;
+  budgetTransactions: PrivacyBudgetTransaction[];
+  queries: Array<QueryHistoryItem & { cohortSize?: number }>;
+  alerts: LeakageAlertItem[];
+  datasets: Array<{
+    id: number;
+    tableName: string;
+    displayName: string;
+    sourceType: string;
+    sourceUrl: string | null;
+    format: string;
+    rowCount: number;
+    lastSyncedAt: string | null;
+    createdAt: string;
+  }>;
+  auditLogs: AuditLogEntry[];
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Copy,
   Database,
   Download,
   Eye,
@@ -9,6 +10,7 @@ import {
   History,
   KeyRound,
   Lock,
+  Mail,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -16,9 +18,10 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { apiFetch, encodeJsonBody } from '../api/client.ts';
+import { apiFetch, encodeJsonBody, formatDpValue } from '../api/client.ts';
 import type {
   AdminOverviewResponse,
+  AdminUserDossierResponse,
   AdminUserSummary,
   AuditChainVerification,
   AuditLogEntry,
@@ -30,7 +33,7 @@ import type {
 interface AdminDashboardProps {
   currentUser: AuthUser;
   onBudgetChanged: () => void;
-  onOpenFullHistory: () => void;
+  onOpenFullHistory: (userId?: number) => void;
 }
 
 type AdminTab = 'users' | 'queries' | 'audit' | 'database';
@@ -75,7 +78,7 @@ export function AdminDashboard({
   const [showServerPasscode, setShowServerPasscode] = useState(false);
 
   const [dbName, setDbName] = useState('');
-  const [dbEngine, setDbEngine] = useState<'sqlite' | 'sqlite-memory' | 'tcp'>('sqlite');
+  const [dbEngine, setDbEngine] = useState<'sqlite' | 'sqlite-memory' | 'tcp' | 'website'>('sqlite');
   const [dbTarget, setDbTarget] = useState('./data/branch_vault.db');
   const [dbBranch, setDbBranch] = useState('All Branches');
   const [dbTestMsg, setDbTestMsg] = useState<string | null>(null);
@@ -93,6 +96,15 @@ export function AdminDashboard({
   const [targetUserPasscode, setTargetUserPasscode] = useState('');
   const [showTargetPasscode, setShowTargetPasscode] = useState(false);
   const [savingAction, setSavingAction] = useState(false);
+  const [issuedResetLink, setIssuedResetLink] = useState<{
+    email: string;
+    link: string;
+  } | null>(null);
+  const [dossier, setDossier] = useState<AdminUserDossierResponse | null>(null);
+  const [dossierLoading, setDossierLoading] = useState(false);
+  const [dossierTab, setDossierTab] = useState<
+    'queries' | 'budget' | 'alerts' | 'datasets' | 'audit'
+  >('queries');
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -212,6 +224,34 @@ export function AdminDashboard({
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to set user passcode.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleSendResetEmail(reqId: number) {
+    setError(null);
+    setNotice(null);
+    setIssuedResetLink(null);
+    setSavingAction(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        emailSent: boolean;
+        recipientEmail: string;
+        resetLink: string;
+        message: string;
+      }>(`/api/admin/passcode-requests/${reqId}/send-reset-email`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setNotice(res.message);
+      if (!res.emailSent && res.resetLink) {
+        setIssuedResetLink({ email: res.recipientEmail, link: res.resetLink });
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to dispatch reset email.');
     } finally {
       setSavingAction(false);
     }
@@ -390,6 +430,43 @@ export function AdminDashboard({
     }
   }
 
+  async function handleLoadWebsiteIntoAnalysis(conn: { name: string; connectionTarget: string }) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/datasets/connect', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: conn.name,
+          sourceType: 'website',
+          url: conn.connectionTarget,
+        }),
+      });
+      setNotice(res.message);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to load website dataset into Query Analysis.'
+      );
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleInspectUser(userId: number) {
+    setError(null);
+    setDossierLoading(true);
+    setDossierTab('queries');
+    try {
+      const res = await apiFetch<AdminUserDossierResponse>(`/api/admin/users/${userId}`);
+      setDossier(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load user data and history.');
+    } finally {
+      setDossierLoading(false);
+    }
+  }
+
   async function handleDeleteQuery(id: number) {
     setError(null);
     setNotice(null);
@@ -400,6 +477,12 @@ export function AdminDashboard({
       });
       setNotice(`Query #${id} removed from active query history.`);
       await loadAll();
+      if (dossier) {
+        const refreshed = await apiFetch<AdminUserDossierResponse>(
+          `/api/admin/users/${dossier.user.id}`
+        );
+        setDossier(refreshed);
+      }
       onBudgetChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete query record.');
@@ -561,11 +644,55 @@ export function AdminDashboard({
         <div className="space-y-6">
           {pendingReqs.length > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-5 shadow-sm space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="font-display text-sm font-semibold text-slate-900">
                   Pending Passcode Reset Requests ({pendingReqs.length})
                 </h3>
+                <span className="text-[11px] text-slate-600">
+                  {overview.smtpStatus?.configured
+                    ? `SMTP Active (${overview.smtpStatus.host})`
+                    : 'SMTP not configured — manual mail link available'}
+                </span>
               </div>
+              {issuedResetLink && (
+                <div className="rounded-lg border border-blue-200 bg-white p-3 text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      One-time reset link for {issuedResetLink.email} (valid 30 min)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIssuedResetLink(null)}
+                      className="text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <p className="font-mono text-[11px] text-slate-600 break-all">
+                    {issuedResetLink.link}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(issuedResetLink.link);
+                        setNotice(`Copied reset link for ${issuedResetLink.email}.`);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy Reset Link
+                    </button>
+                    <a
+                      href={`mailto:${encodeURIComponent(issuedResetLink.email)}?subject=${encodeURIComponent('Leak Lock — Password Reset Link')}&body=${encodeURIComponent(`Hello,\n\nUse this one-time link to reset your Leak Lock account passcode (valid for 30 minutes):\n\n${issuedResetLink.link}\n`)}`}
+                      className="inline-flex items-center gap-1 rounded-md bg-[#2563EB] px-2.5 py-1 font-medium text-white hover:bg-blue-700"
+                    >
+                      <Mail className="h-3 w-3" />
+                      Open in Mail App
+                    </a>
+                  </div>
+                </div>
+              )}
               <div className="divide-y divide-amber-200/70">
                 {pendingReqs.map((req) => (
                   <div
@@ -581,7 +708,16 @@ export function AdminDashboard({
                         {new Date(req.createdAt).toLocaleString()}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={savingAction}
+                        onClick={() => void handleSendResetEmail(req.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-60"
+                      >
+                        <Mail className="h-3.5 w-3.5" />
+                        Send Reset Email
+                      </button>
                       <button
                         type="button"
                         onClick={() =>
@@ -666,6 +802,14 @@ export function AdminDashboard({
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleInspectUser(u.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                          >
+                            <Eye className="h-3 w-3" />
+                            Data &amp; History
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleGrantEpsilon(u)}
@@ -891,7 +1035,7 @@ export function AdminDashboard({
               </select>
               <button
                 type="button"
-                onClick={onOpenFullHistory}
+                onClick={() => onOpenFullHistory()}
                 className="text-xs font-medium text-blue-600 hover:text-blue-700"
               >
                 Open Full Query History →
@@ -1114,10 +1258,10 @@ export function AdminDashboard({
           >
             <div>
               <h3 className="font-display text-sm font-semibold text-slate-900">
-                Configure New Database Connection
+                Configure New Database or Website Connection
               </h3>
               <p className="text-xs text-slate-500">
-                Add a SQLite branch vault file, in-memory database, or test a remote TCP database host.
+                Add a SQLite branch vault file, in-memory database, remote TCP host, or external website dataset URL for DP analysis.
               </p>
             </div>
 
@@ -1145,14 +1289,16 @@ export function AdminDashboard({
                 <select
                   value={dbEngine}
                   onChange={(e) => {
-                    const next = e.target.value as 'sqlite' | 'sqlite-memory' | 'tcp';
+                    const next = e.target.value as 'sqlite' | 'sqlite-memory' | 'tcp' | 'website';
                     setDbEngine(next);
                     if (next === 'sqlite-memory') {
                       setDbTarget(':memory:');
-                    } else if (next === 'sqlite' && dbTarget === ':memory:') {
+                    } else if (next === 'sqlite' && (dbTarget === ':memory:' || dbTarget.startsWith('http'))) {
                       setDbTarget('./data/branch_vault.db');
-                    } else if (next === 'tcp' && (dbTarget === ':memory:' || dbTarget.endsWith('.db'))) {
+                    } else if (next === 'tcp' && (dbTarget === ':memory:' || dbTarget.endsWith('.db') || dbTarget.startsWith('http'))) {
                       setDbTarget('127.0.0.1:5432');
+                    } else if (next === 'website' && !dbTarget.startsWith('http')) {
+                      setDbTarget('https://example.org/dataset.json');
                     }
                   }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
@@ -1160,6 +1306,7 @@ export function AdminDashboard({
                   <option value="sqlite">Local SQLite File (.db)</option>
                   <option value="sqlite-memory">In-Memory SQLite</option>
                   <option value="tcp">Remote DB Host (TCP Probe)</option>
+                  <option value="website">External Website / Data Feed (URL)</option>
                 </select>
               </div>
 
@@ -1183,7 +1330,11 @@ export function AdminDashboard({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  {dbEngine === 'tcp' ? 'Host : Port or URI' : 'File Path / Target'}
+                  {dbEngine === 'tcp'
+                    ? 'Host : Port or URI'
+                    : dbEngine === 'website'
+                      ? 'Website Data URL (JSON / CSV / HTML)'
+                      : 'File Path / Target'}
                 </label>
                 <input
                   type="text"
@@ -1191,7 +1342,13 @@ export function AdminDashboard({
                   disabled={dbEngine === 'sqlite-memory'}
                   value={dbEngine === 'sqlite-memory' ? ':memory:' : dbTarget}
                   onChange={(e) => setDbTarget(e.target.value)}
-                  placeholder={dbEngine === 'tcp' ? 'db.internal:5432' : './data/north_branch.db'}
+                  placeholder={
+                    dbEngine === 'tcp'
+                      ? 'db.internal:5432'
+                      : dbEngine === 'website'
+                        ? 'https://example.org/dataset.json'
+                        : './data/north_branch.db'
+                  }
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none disabled:bg-slate-50"
                 />
               </div>
@@ -1265,7 +1422,7 @@ export function AdminDashboard({
                           >
                             Test
                           </button>
-                          {!conn.isActive && conn.engine !== 'tcp' && (
+                          {!conn.isActive && conn.engine !== 'tcp' && conn.engine !== 'website' && (
                             <button
                               type="button"
                               disabled={savingAction}
@@ -1273,6 +1430,16 @@ export function AdminDashboard({
                               className="rounded-md bg-[#0B1528] px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
                             >
                               Connect
+                            </button>
+                          )}
+                          {conn.engine === 'website' && (
+                            <button
+                              type="button"
+                              disabled={savingAction}
+                              onClick={() => handleLoadWebsiteIntoAnalysis(conn)}
+                              className="rounded-md bg-[#2563EB] px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
+                            >
+                              Load into Analysis
                             </button>
                           )}
                           {!conn.isActive && (
@@ -1362,6 +1529,346 @@ export function AdminDashboard({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {(dossier || dossierLoading) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-6 py-4">
+              {dossier ? (
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-display text-base font-semibold text-slate-900">
+                      {dossier.user.fullName}
+                    </h3>
+                    <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                      {dossier.user.role}
+                    </span>
+                    <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                      {dossier.user.branch || 'Headquarters'}
+                    </span>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        dossier.user.isActive ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {dossier.user.isActive ? 'Active' : 'Deactivated'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    {dossier.user.email} · Provider: {dossier.user.authProvider} · Active Sessions:{' '}
+                    {dossier.user.activeSessions} · Joined{' '}
+                    {new Date(dossier.user.createdAt).toLocaleDateString()}
+                  </p>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-500">Loading user data and history...</div>
+              )}
+
+              <div className="flex items-center gap-2">
+                {dossier && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const uid = dossier.user.id;
+                      setDossier(null);
+                      onOpenFullHistory(uid);
+                    }}
+                    className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                  >
+                    Open in Query History →
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDossier(null)}
+                  className="rounded-md p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                  aria-label="Close user inspector"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {dossier && (
+              <div className="flex-1 overflow-y-auto p-6 space-y-5">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-xs">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <span className="text-slate-500">Total Queries</span>
+                    <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+                      {dossier.kpis.totalQueries}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <span className="text-slate-500">Allowed · Blocked</span>
+                    <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+                      {dossier.kpis.allowedQueries} · {dossier.kpis.blockedQueries}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <span className="text-slate-500">Avg / Peak Risk</span>
+                    <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+                      {dossier.kpis.avgRiskScore} / {dossier.kpis.peakRiskScore}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <span className="text-slate-500">Privacy Budget</span>
+                    <p className="mt-1 font-mono text-sm font-semibold text-slate-900 tabular-nums">
+                      {dossier.budget.usedEpsilon.toFixed(2)} / {dossier.budget.totalEpsilon.toFixed(1)} ε
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {dossier.budget.remainingEpsilon.toFixed(2)} ε left
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <span className="text-slate-500">Alerts · Datasets</span>
+                    <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
+                      {dossier.kpis.totalAlertCount} · {dossier.kpis.datasetCount}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2 text-xs">
+                  {(
+                    [
+                      ['queries', `Query History (${dossier.queries.length})`],
+                      ['budget', `Budget Ledger (${dossier.budgetTransactions.length})`],
+                      ['alerts', `Leakage Alerts (${dossier.alerts.length})`],
+                      ['datasets', `Connected Datasets (${dossier.datasets.length})`],
+                      ['audit', `Audit Trail (${dossier.auditLogs.length})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setDossierTab(key)}
+                      className={`rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                        dossierTab === key
+                          ? 'bg-[#0B1528] text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {dossierTab === 'queries' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th className="px-3 py-2.5">Query · Dataset</th>
+                          <th className="px-3 py-2.5">Status</th>
+                          <th className="px-3 py-2.5">Risk · Sim</th>
+                          <th className="px-3 py-2.5">DP Output</th>
+                          <th className="px-3 py-2.5 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {dossier.queries.length === 0 ? (
+                          <tr>
+                            <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                              No queries recorded for this user.
+                            </td>
+                          </tr>
+                        ) : (
+                          dossier.queries.map((q) => (
+                            <tr key={q.id} className="hover:bg-slate-50/70">
+                              <td className="px-3 py-2.5 max-w-md">
+                                <p className="truncate font-mono text-slate-900">{q.queryText}</p>
+                                <p className="text-[11px] text-slate-500">
+                                  #{q.id} · {q.datasetName} ·{' '}
+                                  {new Date(q.createdAt).toLocaleString()}
+                                </p>
+                                {q.blockReason && (
+                                  <p className="mt-0.5 text-[11px] text-rose-700">{q.blockReason}</p>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span
+                                  className={`font-medium ${
+                                    q.status === 'Allowed' ? 'text-emerald-700' : 'text-rose-700'
+                                  }`}
+                                >
+                                  {q.status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700">
+                                {q.riskScore} ({q.riskLevel}) · {Math.round(q.similarityScore * 100)}%
+                              </td>
+                              <td className="px-3 py-2.5 font-mono tabular-nums">
+                                {q.dpResult ? (
+                                  <span className="font-semibold text-slate-900">
+                                    {formatDpValue(q.dpResult.noisyValue, q.dpResult.unit)}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteQuery(q.id)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Delete
+                                </button>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {dossierTab === 'budget' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th className="px-3 py-2.5">Reason</th>
+                          <th className="px-3 py-2.5">Delta</th>
+                          <th className="px-3 py-2.5">Used Before → After</th>
+                          <th className="px-3 py-2.5">Timestamp</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {dossier.budgetTransactions.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
+                              No privacy budget transactions recorded.
+                            </td>
+                          </tr>
+                        ) : (
+                          dossier.budgetTransactions.map((tx) => (
+                            <tr key={tx.id}>
+                              <td className="px-3 py-2.5">
+                                <p className="font-medium text-slate-900">{tx.reason}</p>
+                                {tx.queryText && (
+                                  <p className="truncate font-mono text-[11px] text-slate-500 max-w-md">
+                                    {tx.queryText}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-rose-700 tabular-nums">
+                                +{tx.epsilonDelta.toFixed(2)} ε
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                                {tx.balanceBefore.toFixed(2)} → {tx.balanceAfter.toFixed(2)} ε
+                              </td>
+                              <td className="px-3 py-2.5 text-slate-500">
+                                {new Date(tx.createdAt).toLocaleString()}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {dossierTab === 'alerts' && (
+                  <div className="space-y-2.5">
+                    {dossier.alerts.length === 0 ? (
+                      <div className="rounded-xl border border-slate-200 p-8 text-center text-xs text-slate-500">
+                        No leakage alerts triggered by this user.
+                      </div>
+                    ) : (
+                      dossier.alerts.map((al) => (
+                        <div key={al.id} className="rounded-xl border border-slate-200 p-3.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              {al.alertType} · {al.severity}
+                            </span>
+                            <span className="text-[11px] text-slate-500">
+                              {new Date(al.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-slate-700">{al.description}</p>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Action: {al.recommendedAction}
+                          </p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {dossierTab === 'datasets' && (
+                  <div className="space-y-2.5">
+                    {dossier.datasets.length === 0 ? (
+                      <div className="rounded-xl border border-slate-200 p-8 text-center text-xs text-slate-500">
+                        No external websites or custom datasets connected by this user.
+                      </div>
+                    ) : (
+                      dossier.datasets.map((ds) => (
+                        <div key={ds.id} className="rounded-xl border border-slate-200 p-3.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              {ds.displayName} ({ds.tableName})
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-600">
+                              {ds.format.toUpperCase()} · {ds.rowCount} rows
+                            </span>
+                          </div>
+                          {ds.sourceUrl && (
+                            <p className="mt-1 truncate font-mono text-[11px] text-slate-500">
+                              {ds.sourceUrl}
+                            </p>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {dossierTab === 'audit' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th className="px-3 py-2.5">Action</th>
+                          <th className="px-3 py-2.5">Summary</th>
+                          <th className="px-3 py-2.5">Envelope · Hash</th>
+                          <th className="px-3 py-2.5">Timestamp</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {dossier.auditLogs.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
+                              No audit events recorded for this user.
+                            </td>
+                          </tr>
+                        ) : (
+                          dossier.auditLogs.map((log) => (
+                            <tr key={log.id}>
+                              <td className="px-3 py-2.5 font-mono font-medium text-slate-900">
+                                #{log.id} · {log.action}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600 max-w-xs truncate">
+                                {JSON.stringify(log.summary)}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500">
+                                {log.currentHash.slice(0, 14)}…
+                              </td>
+                              <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
+                                {new Date(log.timestamp).toLocaleString()}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

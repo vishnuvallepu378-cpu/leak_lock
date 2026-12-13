@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -19,10 +20,10 @@ _BANNED_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SELECT_RE = re.compile(
-    r"^SELECT\s+(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-z_]+)\s*\)\s+FROM\s+([a-z_]+)(?:\s+WHERE\s+(.+))?$",
+    r"^SELECT\s+(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-z_][a-z0-9_]*)\s*\)\s+FROM\s+([a-z_][a-z0-9_]*)(?:\s+WHERE\s+(.+))?$",
     re.IGNORECASE,
 )
-_WHERE_CLAUSE_RE = re.compile(r"^([a-z_]+)\s*=\s*'([^']+)'$", re.IGNORECASE)
+_WHERE_CLAUSE_RE = re.compile(r"^([a-z_][a-z0-9_]*)\s*=\s*'([^']+)'$", re.IGNORECASE)
 
 
 @dataclass
@@ -35,7 +36,9 @@ class ParsedAnalyticalQuery:
     normalized_signature: str
 
 
-def parse_and_validate_analytical_query(raw_input: Any) -> dict[str, Any]:
+def parse_and_validate_analytical_query(
+    raw_input: Any, dataset_schemas: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
     if not isinstance(raw_input, str):
         return {"ok": False, "reason": "Query text must be a string."}
 
@@ -54,7 +57,7 @@ def parse_and_validate_analytical_query(raw_input: Any) -> dict[str, Any]:
         return {
             "ok": False,
             "reason": (
-                'Only parameterized single-aggregate queries on "employees" are allowed '
+                'Only parameterized single-aggregate queries on an approved dataset (e.g. "employees" or a connected website dataset) are allowed '
                 "(e.g., SELECT AVG(salary) FROM employees WHERE department = 'Department A'). "
                 "Raw SELECT * row retrieval is blocked."
             ),
@@ -67,19 +70,28 @@ def parse_and_validate_analytical_query(raw_input: Any) -> dict[str, Any]:
 
     if operation not in ALLOWED_OPS:
         return {"ok": False, "reason": f'Unsupported aggregate operation "{operation}".'}
-    if table_name != "employees":
-        return {"ok": False, "reason": f'Access denied for table "{table_name}". Only "employees" is approved.'}
+
+    if table_name == "employees":
+        numeric_attrs = NUMERIC_ATTRS
+        filter_columns = FILTER_COLUMNS
+    elif dataset_schemas and table_name in dataset_schemas:
+        ds = dataset_schemas[table_name]
+        numeric_attrs = {a["name"] for a in ds.get("attributes", [])}
+        filter_columns = ds.get("filters", {})
+    else:
+        return {
+            "ok": False,
+            "reason": f'Access denied for table "{table_name}". Select "employees" or a connected website dataset.',
+        }
 
     if raw_attr == "*":
         if operation != "COUNT":
             return {"ok": False, "reason": 'Wildcard "*" is only allowed inside COUNT(*).'}
-    elif raw_attr not in NUMERIC_ATTRS:
+    elif raw_attr not in numeric_attrs:
+        allowed_list = ", ".join(sorted(numeric_attrs)) if numeric_attrs else "COUNT(*)"
         return {
             "ok": False,
-            "reason": (
-                f'Attribute "{raw_attr}" is not an approved numeric aggregate target '
-                "(salary, bonus, performance_score, tenure_years)."
-            ),
+            "reason": f'Attribute "{raw_attr}" is not an approved numeric aggregate target on "{table_name}" ({allowed_list}).',
         }
 
     filters: dict[str, str] = {}
@@ -97,17 +109,18 @@ def parse_and_validate_analytical_query(raw_input: Any) -> dict[str, Any]:
                 }
             col = m.group(1).lower()
             val = m.group(2).strip()
-            allowed_values = FILTER_COLUMNS.get(col)
+            allowed_values = filter_columns.get(col)
             if not allowed_values:
+                allowed_cols = ", ".join(sorted(filter_columns.keys())) or "none"
                 return {
                     "ok": False,
-                    "reason": f'Filter column "{col}" is not approved (allowed: department, gender, role_level, age_bracket).',
+                    "reason": f'Filter column "{col}" is not approved on "{table_name}" (allowed: {allowed_cols}).',
                 }
-            matched_val = next((v for v in allowed_values if v.lower() == val.lower()), None)
+            matched_val = next((v for v in allowed_values if str(v).lower() == val.lower()), None)
             if matched_val is None:
                 return {
                     "ok": False,
-                    "reason": f'Invalid value "{val}" for "{col}". Allowed values: {", ".join(allowed_values)}.',
+                    "reason": f'Invalid value "{val}" for "{col}". Allowed values: {", ".join(allowed_values[:12])}.',
                 }
             if col in filters and filters[col] != matched_val:
                 return {"ok": False, "reason": f'Conflicting predicates on "{col}".'}
@@ -120,7 +133,7 @@ def parse_and_validate_analytical_query(raw_input: Any) -> dict[str, Any]:
         "ok": True,
         "parsed": ParsedAnalyticalQuery(
             raw_text=trimmed,
-            dataset="employees",
+            dataset=table_name,
             operation=operation,
             attribute=raw_attr,
             filters=filters,
@@ -130,27 +143,67 @@ def parse_and_validate_analytical_query(raw_input: Any) -> dict[str, Any]:
 
 
 def evaluate_cohort_and_values(
-    db: sqlite3.Connection, parsed: ParsedAnalyticalQuery
+    db: sqlite3.Connection,
+    parsed: ParsedAnalyticalQuery,
+    dataset_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    where_clauses: list[str] = []
-    params: list[str] = []
+    if parsed.dataset == "employees":
+        where_clauses: list[str] = []
+        params: list[str] = []
 
-    for col in sorted(parsed.filters.keys()):
-        if col not in FILTER_COLUMNS:
-            continue
-        where_clauses.append(f"{col} = ?")
-        params.append(parsed.filters[col])
+        for col in sorted(parsed.filters.keys()):
+            if col not in FILTER_COLUMNS:
+                continue
+            where_clauses.append(f"{col} = ?")
+            params.append(parsed.filters[col])
 
-    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-    attr_col = "1" if parsed.attribute == "*" else parsed.attribute
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        attr_col = "1" if parsed.attribute == "*" else parsed.attribute
 
-    rows = db.execute(
-        f"SELECT id, {attr_col} as val FROM protected_employees {where_sql} ORDER BY id ASC",
-        params,
+        rows = db.execute(
+            f"SELECT id, {attr_col} as val FROM protected_employees {where_sql} ORDER BY id ASC",
+            params,
+        ).fetchall()
+
+        return {
+            "cohortSize": len(rows),
+            "rowIds": [int(r["id"]) for r in rows],
+            "values": [float(r["val"]) for r in rows],
+        }
+
+    ds = (dataset_schemas or {}).get(parsed.dataset)
+    if not ds:
+        return {"cohortSize": 0, "rowIds": [], "values": []}
+
+    dataset_id = int(ds["id"])
+    raw_rows = db.execute(
+        "SELECT id, row_json FROM external_dataset_rows WHERE dataset_id = ? ORDER BY row_index ASC",
+        (dataset_id,),
     ).fetchall()
 
+    row_ids: list[int] = []
+    values: list[float] = []
+    for rr in raw_rows:
+        obj = json.loads(rr["row_json"])
+        matched = True
+        for fcol, fval in parsed.filters.items():
+            if str(obj.get(fcol, "")).strip().lower() != str(fval).strip().lower():
+                matched = False
+                break
+        if not matched:
+            continue
+
+        if parsed.attribute == "*":
+            row_ids.append(int(rr["id"]))
+            values.append(1.0)
+        else:
+            raw_val = obj.get(parsed.attribute)
+            if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                row_ids.append(int(rr["id"]))
+                values.append(float(raw_val))
+
     return {
-        "cohortSize": len(rows),
-        "rowIds": [int(r["id"]) for r in rows],
-        "values": [float(r["val"]) for r in rows],
+        "cohortSize": len(row_ids),
+        "rowIds": row_ids,
+        "values": values,
     }

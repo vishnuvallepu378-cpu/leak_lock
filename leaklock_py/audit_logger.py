@@ -119,18 +119,34 @@ def verify_audit_hash_chain(db: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def get_sanitized_audit_logs(db: sqlite3.Connection, limit: int = 100) -> list[dict[str, Any]]:
-    rows = db.execute(
-        """
-        SELECT a.id, a.user_id, u.email as user_email, u.full_name as user_name,
-               a.query_id, a.action, a.encrypted_payload, a.timestamp, a.previous_hash, a.current_hash
-        FROM audit_logs a
-        LEFT JOIN users u ON u.id = a.user_id
-        ORDER BY a.id DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
+def get_sanitized_audit_logs(
+    db: sqlite3.Connection, limit: int = 100, user_id: int | None = None
+) -> list[dict[str, Any]]:
+    if user_id is not None:
+        rows = db.execute(
+            """
+            SELECT a.id, a.user_id, u.email as user_email, u.full_name as user_name,
+                   a.query_id, a.action, a.encrypted_payload, a.timestamp, a.previous_hash, a.current_hash
+            FROM audit_logs a
+            LEFT JOIN users u ON u.id = a.user_id
+            WHERE a.user_id = ?
+            ORDER BY a.id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT a.id, a.user_id, u.email as user_email, u.full_name as user_name,
+                   a.query_id, a.action, a.encrypted_payload, a.timestamp, a.previous_hash, a.current_hash
+            FROM audit_logs a
+            LEFT JOIN users u ON u.id = a.user_id
+            ORDER BY a.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
 
     result: list[dict[str, Any]] = []
     for row in rows:

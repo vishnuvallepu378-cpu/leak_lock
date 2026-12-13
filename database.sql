@@ -191,3 +191,40 @@ CREATE TABLE IF NOT EXISTS database_connections (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS email_dispatch_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER,
+  recipient_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'smtp',
+  status TEXT NOT NULL,
+  error_detail TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS external_datasets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  table_name TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  source_type TEXT NOT NULL DEFAULT 'website',
+  source_url TEXT,
+  format TEXT NOT NULL DEFAULT 'json',
+  row_count INTEGER NOT NULL DEFAULT 0,
+  schema_json TEXT NOT NULL,
+  created_by INTEGER,
+  last_synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS external_dataset_rows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dataset_id INTEGER NOT NULL,
+  row_index INTEGER NOT NULL,
+  row_json TEXT NOT NULL,
+  FOREIGN KEY (dataset_id) REFERENCES external_datasets(id) ON DELETE CASCADE
+);
+
+

@@ -34,9 +34,11 @@ def compute_differentially_private_result(
     attribute: str,
     values: list[float],
     epsilon: float,
+    bounds_override: tuple[float, float] | None = None,
+    unit_override: str | None = None,
 ) -> dict[str, Any]:
     n = max(1, len(values))
-    bounds = None if attribute == "*" else BOUNDS.get(attribute)
+    bounds = None if attribute == "*" else (bounds_override if bounds_override is not None else BOUNDS.get(attribute))
     clamped = (
         [max(bounds[0], min(bounds[1], v)) for v in values]
         if bounds is not None
@@ -51,16 +53,16 @@ def compute_differentially_private_result(
         sensitivity = 1.0
     elif operation == "SUM":
         raw_agg = sum(clamped)
-        sensitivity = bounds[1] if bounds else 1.0
+        sensitivity = max(abs(bounds[1]), abs(bounds[0]), 1.0) if bounds else 1.0
     elif operation == "AVG":
         raw_agg = sum(clamped) / n
-        sensitivity = (bounds[1] - bounds[0]) / n if bounds else 1.0 / n
+        sensitivity = max(1e-6, bounds[1] - bounds[0]) / n if bounds else 1.0 / n
     elif operation == "MIN":
         raw_agg = min(clamped)
-        sensitivity = (bounds[1] - bounds[0]) / max(2.0, math.sqrt(n)) if bounds else 1.0
+        sensitivity = max(1e-6, bounds[1] - bounds[0]) / max(2.0, math.sqrt(n)) if bounds else 1.0
     elif operation == "MAX":
         raw_agg = max(clamped)
-        sensitivity = (bounds[1] - bounds[0]) / max(2.0, math.sqrt(n)) if bounds else 1.0
+        sensitivity = max(1e-6, bounds[1] - bounds[0]) / max(2.0, math.sqrt(n)) if bounds else 1.0
 
     scale_b = sensitivity / epsilon
     noise = sample_laplace(scale_b)
@@ -71,20 +73,27 @@ def compute_differentially_private_result(
     elif bounds is not None:
         if operation != "SUM":
             noisy_value = max(bounds[0], min(bounds[1], noisy_value))
-        else:
+        elif bounds[0] >= 0:
             noisy_value = max(0.0, noisy_value)
         if attribute == "performance_score":
             noisy_value = round(noisy_value, 2)
         elif attribute == "tenure_years":
             noisy_value = round(noisy_value, 1)
-        else:
+        elif attribute in BOUNDS:
             noisy_value = round(noisy_value)
+        else:
+            noisy_value = round(noisy_value, 2)
 
     noisy_cohort = max(5, round(len(values) + sample_laplace(1.0 / max(0.2, epsilon))))
+    resolved_unit = (
+        "records"
+        if attribute == "*"
+        else (unit_override if unit_override is not None else UNITS.get(attribute, ""))
+    )
 
     return {
         "noisyValue": noisy_value,
-        "unit": UNITS[attribute],
+        "unit": resolved_unit,
         "sensitivity": round(sensitivity, 4),
         "scaleB": round(scale_b, 4),
         "epsilonUsed": epsilon,

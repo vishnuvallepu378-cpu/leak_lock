@@ -34,7 +34,7 @@ def assess_leakage_risk(
             "similarityScore": max_sim,
             "riskScore": 88,
             "riskLevel": "Critical",
-            "recommendedAction": "Remove narrow role or subgroup filters so the cohort contains at least 5 employees.",
+            "recommendedAction": "Remove narrow role or subgroup filters so the cohort contains at least 5 records.",
             "relatedQueries": related,
             "alert": {
                 "alertType": "SMALL_COHORT_PROBE",

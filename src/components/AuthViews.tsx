@@ -22,7 +22,7 @@ interface AuthViewsProps {
 }
 
 type AuthMode = 'login' | 'admin-login' | 'register' | 'bootstrap' | 'forgot';
-type ForgotSubTab = 'request' | 'admin-recover';
+type ForgotSubTab = 'request' | 'complete-reset' | 'admin-recover';
 
 const DEFAULT_BRANCHES = [
   'Headquarters',
@@ -65,6 +65,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
   const [rememberMe, setRememberMe] = useState(false);
   const [acceptTerms, setAcceptTerms] = useState(true);
   const [resetReason, setResetReason] = useState('');
+  const [resetToken, setResetToken] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,6 +74,19 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
   const googleBtnRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const urlToken = (params.get('resetToken') || '').trim();
+    const urlEmail = (params.get('email') || '').trim();
+    if (urlToken) {
+      setMode('forgot');
+      setForgotTab('complete-reset');
+      setResetToken(urlToken);
+      if (urlEmail) {
+        setEmail(urlEmail);
+      }
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
     let active = true;
     apiFetch<AuthConfig>('/api/auth/config')
       .then((cfg) => {
@@ -161,15 +175,44 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
   const availableBranches =
     config?.branches && config.branches.length > 0 ? config.branches : DEFAULT_BRANCHES;
   const branchPasscodeRequired = Boolean(
-    (config?.branchPasscodesConfigured && config.branchPasscodesConfigured[resolvedBranch]) ||
-      config?.globalAdminPasscodeConfigured ||
-      config?.adminPasscodeConfigured
+    config?.branchPasscodesConfigured?.[resolvedBranch] ||
+      config?.globalAdminPasscodeConfigured
   );
 
   function switchMode(next: AuthMode) {
     setMode(next);
     setError(null);
     setSuccessMsg(null);
+  }
+
+  async function sendForgotEmail(targetEmail: string, note: string) {
+    const res = await apiFetch<{
+      ok: boolean;
+      emailSent?: boolean;
+      emailConfigured?: boolean;
+      message: string;
+    }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: targetEmail, reason: note }),
+    });
+    setSuccessMsg(res.message);
+    setResetReason('');
+  }
+
+  async function handleForgotPasswordClick() {
+    switchMode('forgot');
+    setForgotTab('request');
+    const trimmed = email.trim();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setSubmitting(true);
+      try {
+        await sendForgotEmail(trimmed, resetReason);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to send reset email.');
+      } finally {
+        setSubmitting(false);
+      }
+    }
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -236,15 +279,18 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
 
       if (mode === 'forgot') {
         if (forgotTab === 'request') {
+          await sendForgotEmail(email, resetReason);
+        } else if (forgotTab === 'complete-reset') {
           const res = await apiFetch<{ ok: boolean; message: string }>(
-            '/api/auth/request-passcode-reset',
+            '/api/auth/reset-password',
             {
               method: 'POST',
-              body: JSON.stringify({ email, reason: resetReason }),
+              body: encodeJsonBody({ email, token: resetToken, newPassword: password }),
             }
           );
           setSuccessMsg(res.message);
-          setResetReason('');
+          setPassword('');
+          setResetToken('');
         } else {
           const res = await apiFetch<{ ok: boolean; message: string }>(
             '/api/auth/admin-recover-passcode',
@@ -388,6 +434,23 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
             </div>
           )}
 
+          {mode === 'bootstrap' && (
+            <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+              <p className="font-semibold text-slate-900">
+                {config && !config.hasAdminAccount && !branchPasscodeRequired
+                  ? 'Initial Administrator Setup'
+                  : 'Branch Administrator Claim'}
+              </p>
+              <p className="mt-0.5 text-slate-600">
+                {config && !config.hasAdminAccount && !branchPasscodeRequired
+                  ? `Create the first Administrator account for ${resolvedBranch}. You may also define a unique Server Admin Passcode (min 8 chars) below or configure branch passcodes later in Admin Console.`
+                  : config?.branchPasscodesConfigured?.[resolvedBranch]
+                    ? `Enter the unique Server Admin Passcode configured for ${resolvedBranch} to claim Administrator access.`
+                    : `Enter the configured Server Admin Passcode to claim Administrator access for ${resolvedBranch}.`}
+              </p>
+            </div>
+          )}
+
           {configError && (
             <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -413,7 +476,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
             <div className="mt-5">
               <div className="flex items-center justify-between">
                 <h2 className="font-display text-lg font-semibold text-slate-900">
-                  Passcode Recovery
+                  Forgot Password
                 </h2>
                 <button
                   type="button"
@@ -424,11 +487,10 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                 </button>
               </div>
               <p className="mt-1 text-xs text-slate-500">
-                Only an Administrator can change account passcodes. Submit a reset request or set
-                a User / Admin passcode using the Server Admin Passcode.
+                Send a password reset link and one-time code to your account email, complete a reset with your emailed code, or recover via Server Admin Passcode.
               </p>
 
-              <div className="mt-4 flex gap-2 border-b border-slate-200 text-xs font-medium">
+              <div className="mt-4 flex flex-wrap gap-3 border-b border-slate-200 text-xs font-medium">
                 <button
                   type="button"
                   onClick={() => {
@@ -442,7 +504,22 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                       : 'border-transparent text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Request Admin Reset
+                  Send Reset Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotTab('complete-reset');
+                    setError(null);
+                    setSuccessMsg(null);
+                  }}
+                  className={`pb-2 border-b-2 transition-colors ${
+                    forgotTab === 'complete-reset'
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Enter Reset Code
                 </button>
                 {config?.adminPasscodeConfigured && (
                   <button
@@ -458,7 +535,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                         : 'border-transparent text-slate-500 hover:text-slate-800'
                     }`}
                   >
-                    Set User / Admin Passcode
+                    Admin Passcode
                   </button>
                 )}
               </div>
@@ -541,7 +618,24 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               </div>
             )}
 
-            {((mode !== 'forgot') || (mode === 'forgot' && forgotTab === 'admin-recover')) && (
+            {mode === 'forgot' && forgotTab === 'complete-reset' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  One-Time Reset Code (from Email)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={resetToken}
+                  onChange={(e) => setResetToken(e.target.value)}
+                  placeholder="Paste the one-time reset code from your email"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+            )}
+
+            {((mode !== 'forgot') ||
+              (mode === 'forgot' && (forgotTab === 'complete-reset' || forgotTab === 'admin-recover'))) && (
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-xs font-medium text-slate-700">
@@ -550,7 +644,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                   {(mode === 'login' || mode === 'admin-login') && (
                     <button
                       type="button"
-                      onClick={() => switchMode('forgot')}
+                      onClick={() => void handleForgotPasswordClick()}
                       className="text-xs font-medium text-blue-600 hover:text-blue-700"
                     >
                       Forgot password?
@@ -578,24 +672,29 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               </div>
             )}
 
-            {((mode === 'bootstrap' && branchPasscodeRequired) ||
+            {((mode === 'bootstrap' && (branchPasscodeRequired || (config && !config.hasAdminAccount))) ||
               (mode === 'forgot' && forgotTab === 'admin-recover')) && (
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   {mode === 'bootstrap'
-                    ? `Server Admin Passcode (${resolvedBranch})`
+                    ? branchPasscodeRequired
+                      ? `Server Admin Passcode (${resolvedBranch})`
+                      : `Set Unique Server Admin Passcode for ${resolvedBranch} (Optional)`
                     : 'Branch / Server Admin Passcode'}
                 </label>
                 <div className="relative">
                   <input
                     type={showPasscode ? 'text' : 'password'}
-                    required
+                    required={mode !== 'bootstrap' || branchPasscodeRequired}
+                    minLength={mode === 'bootstrap' && !branchPasscodeRequired ? 8 : undefined}
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
                     placeholder={
                       mode === 'bootstrap'
-                        ? `Enter unique passcode for ${resolvedBranch}`
-                        : "Enter the user's branch Server Admin Passcode"
+                        ? branchPasscodeRequired
+                          ? `Enter passcode for ${resolvedBranch}`
+                          : 'Min 8 chars, or leave blank to set later'
+                        : "Enter the account's branch Server Admin Passcode"
                     }
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                   />
@@ -653,8 +752,10 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                       : mode === 'bootstrap'
                         ? 'Claim Administrator Access'
                         : forgotTab === 'request'
-                          ? 'Submit Reset Request'
-                          : 'Update User / Admin Passcode'}
+                          ? 'Send Password Reset Email'
+                          : forgotTab === 'complete-reset'
+                            ? 'Reset Password'
+                            : 'Update User / Admin Passcode'}
             </button>
           </form>
 

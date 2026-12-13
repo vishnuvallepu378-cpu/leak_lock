@@ -20,6 +20,7 @@ import type {
 
 interface QueryHistoryProps {
   user: AuthUser;
+  initialUserId?: number | null;
   onDataChanged: () => void;
 }
 
@@ -31,13 +32,16 @@ const DEFAULT_BRANCHES = [
   'West Branch',
 ];
 
-export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
+export function QueryHistory({ user, initialUserId = null, onDataChanged }: QueryHistoryProps) {
   const isAdmin = user.role === 'Admin';
   const [scope, setScope] = useState<'mine' | 'all'>(isAdmin ? 'all' : 'mine');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [riskFilter, setRiskFilter] = useState('ALL');
   const [branchFilter, setBranchFilter] = useState('ALL');
+  const [userFilter, setUserFilter] = useState<string>(
+    initialUserId ? String(initialUserId) : 'ALL'
+  );
   const [page, setPage] = useState(1);
 
   const [data, setData] = useState<QueryHistoryResponse | null>(null);
@@ -49,6 +53,16 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
   const [detailSims, setDetailSims] = useState<Array<Record<string, unknown>>>([]);
   const [confirmDeleteIds, setConfirmDeleteIds] = useState<number[] | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (initialUserId) {
+      setScope('all');
+      setUserFilter(String(initialUserId));
+      setPage(1);
+    } else {
+      setUserFilter('ALL');
+    }
+  }, [initialUserId]);
 
   const fetchHistory = useCallback(async () => {
     setLoading(true);
@@ -66,6 +80,9 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
       if (scope === 'all' && isAdmin && branchFilter !== 'ALL') {
         params.set('branch', branchFilter);
       }
+      if (scope === 'all' && isAdmin && userFilter !== 'ALL') {
+        params.set('userId', userFilter);
+      }
       const endpoint =
         scope === 'all' && isAdmin
           ? `/api/admin/queries/history?${params.toString()}`
@@ -78,7 +95,7 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
     } finally {
       setLoading(false);
     }
-  }, [branchFilter, isAdmin, page, riskFilter, scope, search, statusFilter]);
+  }, [branchFilter, isAdmin, page, riskFilter, scope, search, statusFilter, userFilter]);
 
   useEffect(() => {
     void fetchHistory();
@@ -87,7 +104,9 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
   async function openDetail(id: number) {
     try {
       const endpoint =
-        scope === 'all' && isAdmin ? `/api/admin/queries/${id}` : `/api/queries/${id}`;
+        scope === 'all' && isAdmin
+          ? `/api/admin/queries/${id}${userFilter !== 'ALL' ? '?includeUserResults=1' : ''}`
+          : `/api/queries/${id}`;
       const res = await apiFetch<{
         query: QueryHistoryItem;
         similarities: Array<Record<string, unknown>>;
@@ -214,22 +233,41 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
           </select>
 
           {isAdmin && scope === 'all' && (
-            <select
-              value={branchFilter}
-              onChange={(e) => {
-                setBranchFilter(e.target.value);
-                setPage(1);
-              }}
-              aria-label="Filter by branch"
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-            >
-              <option value="ALL">All Branches</option>
-              {branchOptions.map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
+            <>
+              <select
+                value={branchFilter}
+                onChange={(e) => {
+                  setBranchFilter(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="Filter by branch"
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              >
+                <option value="ALL">All Branches</option>
+                {branchOptions.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={userFilter}
+                onChange={(e) => {
+                  setUserFilter(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="Filter by user"
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 max-w-[220px]"
+              >
+                <option value="ALL">All Users</option>
+                {(data?.users || []).map((u) => (
+                  <option key={u.id} value={String(u.id)}>
+                    {u.fullName} ({u.email})
+                  </option>
+                ))}
+              </select>
+            </>
           )}
         </div>
 

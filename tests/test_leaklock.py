@@ -1035,6 +1035,582 @@ class LeakLockPythonTestSuite(unittest.TestCase):
                     except OSError:
                         pass
 
+    def test_05_short_env_passcode_ignored_and_initial_branch_passcode_setup(self) -> None:
+        reset_db_for_tests()
+        prev = os.environ.get("LEAKLOCK_ADMIN_PASSCODE")
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "dev"
+        try:
+            status, cfg = self.req_json("/api/auth/config")
+            self.assertEqual(status, 200)
+            self.assertFalse(cfg["hasAdminAccount"])
+            self.assertFalse(cfg["globalAdminPasscodeConfigured"])
+            self.assertTrue(cfg["adminPasscodeInvalid"])
+
+            # Short optional branch passcode (<8 chars) is rejected cleanly with 400
+            status, short_boot = self.req_json(
+                "/api/auth/bootstrap",
+                method="POST",
+                body={
+                    "encodedPayload": encode_b64(
+                        {
+                            "fullName": "HQ Lead",
+                            "email": "hq.lead@leaklock.dev",
+                            "branch": "Headquarters",
+                            "password": "HqLeadPass#2026",
+                            "passcode": "short",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(status, 400)
+
+            # First-run Admin Setup with valid 8+ char passcode initializes Admin and Headquarters branch passcode
+            status, ok_boot = self.req_json(
+                "/api/auth/bootstrap",
+                method="POST",
+                body={
+                    "encodedPayload": encode_b64(
+                        {
+                            "fullName": "HQ Lead",
+                            "email": "hq.lead@leaklock.dev",
+                            "branch": "Headquarters",
+                            "password": "HqLeadPass#2026",
+                            "passcode": "HqUniqueKey#2026",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(ok_boot["user"]["role"], "Admin")
+            self.assertEqual(ok_boot["user"]["branch"], "Headquarters")
+
+            # Subsequent Headquarters bootstrap enforces the newly configured branch passcode
+            status, wrong_boot = self.req_json(
+                "/api/auth/bootstrap",
+                method="POST",
+                body={
+                    "encodedPayload": encode_b64(
+                        {
+                            "fullName": "Second HQ Admin",
+                            "email": "hq2@leaklock.dev",
+                            "branch": "Headquarters",
+                            "password": "HqSecond#2026",
+                            "passcode": "WrongPasscode#99",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(status, 401)
+
+            # Unconfigured branch without global fallback rejects unauthorized bootstrap (409)
+            status, unconf_branch = self.req_json(
+                "/api/auth/bootstrap",
+                method="POST",
+                body={
+                    "encodedPayload": encode_b64(
+                        {
+                            "fullName": "West Admin",
+                            "email": "west@leaklock.dev",
+                            "branch": "West Branch",
+                            "password": "WestPass#2026",
+                            "passcode": "AnyKey#2026",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(status, 409)
+
+            status, cfg_after = self.req_json("/api/auth/config")
+            self.assertEqual(status, 200)
+            self.assertTrue(cfg_after["hasAdminAccount"])
+            self.assertTrue(cfg_after["branchPasscodesConfigured"]["Headquarters"])
+            self.assertFalse(cfg_after["branchPasscodesConfigured"]["West Branch"])
+        finally:
+            if prev is None:
+                os.environ.pop("LEAKLOCK_ADMIN_PASSCODE", None)
+            else:
+                os.environ["LEAKLOCK_ADMIN_PASSCODE"] = prev
+
+    def test_06_forgot_password_email_dispatch_and_reset_completion(self) -> None:
+        from unittest.mock import patch
+        import re as _re
+
+        reset_db_for_tests()
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "InitialServerPass#99"
+        sent_messages: list[tuple[dict, object]] = []
+
+        _, u_reg = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "Mail Analyst",
+                "email": "mail.user@leaklock.dev",
+                "branch": "North Branch",
+                "password": "MailUser#2026",
+                "acceptTerms": True,
+            },
+        )
+        old_token = u_reg["token"]
+
+        _, a_boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "HQ Admin",
+                        "email": "hq.mailadmin@leaklock.dev",
+                        "branch": "Headquarters",
+                        "password": "HqMailAdmin#2026",
+                        "passcode": "InitialServerPass#99",
+                    }
+                )
+            },
+        )
+        admin_token = a_boot["token"]
+
+        # Header injection attempt rejected
+        status, bad_hdr = self.req_json(
+            "/api/auth/forgot-password",
+            method="POST",
+            body={"email": "mail.user@leaklock.dev\r\nBcc: evil@attacker.tld"},
+        )
+        self.assertEqual(status, 400)
+
+        prev_smtp = {k: os.environ.get(k) for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "APP_URL")}
+        os.environ["SMTP_HOST"] = "smtp.example.org"
+        os.environ["SMTP_PORT"] = "587"
+        os.environ["SMTP_USER"] = "mailer@leaklock.dev"
+        os.environ["SMTP_PASS"] = "smtp-secret-value"
+        os.environ["SMTP_FROM"] = "no-reply@leaklock.dev"
+        os.environ["APP_URL"] = "https://leaklock.example.org"
+        try:
+            def fake_smtp_send(cfg, msg):
+                sent_messages.append((cfg, msg))
+
+            with patch("leaklock_py.mailer._smtp_send", side_effect=fake_smtp_send):
+                status, forgot_res = self.req_json(
+                    "/api/auth/forgot-password",
+                    method="POST",
+                    body={"email": "mail.user@leaklock.dev", "reason": "Device rotated"},
+                )
+
+            self.assertEqual(status, 200)
+            self.assertTrue(forgot_res["ok"])
+            self.assertTrue(forgot_res["emailSent"])
+            self.assertTrue(forgot_res["emailConfigured"])
+            self.assertNotIn("resetToken", forgot_res)
+            self.assertEqual(len(sent_messages), 1)
+
+            sent_cfg, sent_msg = sent_messages[0]
+            self.assertEqual(sent_cfg["host"], "smtp.example.org")
+            self.assertEqual(sent_msg["To"], "mail.user@leaklock.dev")
+            self.assertEqual(sent_msg["From"], "no-reply@leaklock.dev")
+            body_text = sent_msg.get_body(preferencelist=("plain",)).get_content()
+            m = _re.search(r"resetToken=([a-f0-9]+)", body_text)
+            self.assertIsNotNone(m)
+            raw_reset_token = m.group(1)
+
+            # Complete reset using the emailed one-time token
+            status, reset_res = self.req_json(
+                "/api/auth/reset-password",
+                method="POST",
+                body={
+                    "encodedPayload": encode_b64(
+                        {
+                            "email": "mail.user@leaklock.dev",
+                            "token": raw_reset_token,
+                            "newPassword": "MailUserNew#2026",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(reset_res["ok"])
+
+            # Token cannot be reused
+            status, reuse_res = self.req_json(
+                "/api/auth/reset-password",
+                method="POST",
+                body={
+                    "encodedPayload": encode_b64(
+                        {
+                            "email": "mail.user@leaklock.dev",
+                            "token": raw_reset_token,
+                            "newPassword": "MailUserThird#2026",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(status, 400)
+
+            # Old session was revoked upon password reset
+            status, old_me = self.req_json("/api/auth/me", token=old_token)
+            self.assertEqual(status, 401)
+
+            # Sign in works with new password
+            status, new_login = self.req_json(
+                "/api/auth/login",
+                method="POST",
+                body={
+                    "email": "mail.user@leaklock.dev",
+                    "password": "MailUserNew#2026",
+                    "branch": "North Branch",
+                },
+            )
+            self.assertEqual(status, 200)
+
+            # Admin can also trigger reset email from pending requests when SMTP is unconfigured
+            os.environ.pop("SMTP_HOST", None)
+            status, _ = self.req_json(
+                "/api/auth/forgot-password",
+                method="POST",
+                body={"email": "mail.user@leaklock.dev", "reason": "Need link"},
+            )
+            self.assertEqual(status, 200)
+
+            _, ov = self.req_json("/api/admin/overview", token=admin_token)
+            pending = next(r for r in ov["passcodeRequests"] if r["userEmail"] == "mail.user@leaklock.dev")
+            self.assertGreaterEqual(len(ov["emailDispatchLogs"]), 2)
+
+            status, admin_send = self.req_json(
+                f"/api/admin/passcode-requests/{pending['id']}/send-reset-email",
+                method="POST",
+                token=admin_token,
+                body={},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(admin_send["emailSent"])
+            self.assertIn("resetToken=", admin_send["resetLink"])
+        finally:
+            for k, v in prev_smtp.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_07_website_connector_ssrf_and_dp_analysis(self) -> None:
+        import json as _json
+        import socket as _socket
+        from unittest.mock import patch
+
+        reset_db_for_tests()
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "InitialServerPass#99"
+
+        _, u_reg = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "Web Data Analyst",
+                "email": "web.analyst@leaklock.dev",
+                "branch": "Headquarters",
+                "password": "WebAnalyst#2026",
+                "acceptTerms": True,
+            },
+        )
+        user_token = u_reg["token"]
+
+        _, a_boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "Web Admin",
+                        "email": "web.admin@leaklock.dev",
+                        "branch": "Headquarters",
+                        "password": "WebAdmin#2026",
+                        "passcode": "InitialServerPass#99",
+                    }
+                )
+            },
+        )
+        admin_token = a_boot["token"]
+
+        # 1. SSRF URL validation blocks localhost, private IPs, metadata, and file:// scheme
+        blocked_urls = [
+            "http://127.0.0.1:3000/api/health",
+            "http://localhost/secret.json",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/data.csv",
+            "http://192.168.1.5/data.json",
+            "file:///etc/passwd",
+        ]
+        for bad_url in blocked_urls:
+            status, bad_res = self.req_json(
+                "/api/datasets/connect",
+                method="POST",
+                token=user_token,
+                body={"name": "Blocked Probe", "sourceType": "website", "url": bad_url},
+            )
+            self.assertEqual(status, 400, f"Expected SSRF block for {bad_url}: {bad_res}")
+
+        # 2. DNS rebinding / private DNS resolution blocked even for domain hostnames
+        with patch("leaklock_py.website_connector._resolve_host_ips", return_value=["127.0.0.1"]):
+            status, dns_blocked = self.req_json(
+                "/api/datasets/connect",
+                method="POST",
+                token=user_token,
+                body={"name": "DNS Rebind", "sourceType": "website", "url": "https://public.example.org/data.json"},
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("restricted", dns_blocked["error"].lower())
+
+        # 3. Connect external JSON website dataset and run DP queries, k-anonymity & duplicate checks
+        sample_json = _json.dumps(
+            {
+                "results": [
+                    {"region": "North", "salary": 85000, "years": 4},
+                    {"region": "North", "salary": 92000, "years": 6},
+                    {"region": "North", "salary": 88000, "years": 5},
+                    {"region": "North", "salary": 95000, "years": 7},
+                    {"region": "North", "salary": 90000, "years": 5},
+                    {"region": "North", "salary": 91000, "years": 6},
+                    {"region": "South", "salary": 78000, "years": 3},
+                    {"region": "South", "salary": 81000, "years": 4},
+                    {"region": "South", "salary": 79000, "years": 3},
+                    {"region": "South", "salary": 84000, "years": 5},
+                    {"region": "South", "salary": 80000, "years": 4},
+                    {"region": "Tiny", "salary": 120000, "years": 9},
+                    {"region": "Tiny", "salary": 125000, "years": 10},
+                ]
+            }
+        ).encode("utf-8")
+
+        with (
+            patch("leaklock_py.website_connector._resolve_host_ips", return_value=["93.184.216.34"]),
+            patch(
+                "leaklock_py.website_connector._http_fetch_bytes",
+                return_value=(sample_json, "application/json", 200),
+            ),
+        ):
+            status, conn_res = self.req_json(
+                "/api/datasets/connect",
+                method="POST",
+                token=user_token,
+                body={
+                    "name": "Global Salary Benchmark",
+                    "sourceType": "website",
+                    "url": "https://data.example.org/salaries.json",
+                },
+            )
+            self.assertEqual(status, 201)
+            self.assertTrue(conn_res["ok"])
+            table_name = conn_res["dataset"]["tableName"]
+            self.assertTrue(table_name.startswith("ds_"))
+            self.assertEqual(conn_res["dataset"]["rowCount"], 13)
+
+            # Verify schema-info exposes both built-in employees and connected website dataset
+            status, schema_info = self.req_json("/api/queries/schema-info", token=user_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(schema_info["approvedTable"], "employees")
+            table_names = [d["tableName"] for d in schema_info["datasets"]]
+            self.assertIn("employees", table_names)
+            self.assertIn(table_name, table_names)
+
+            # Execute DP query on website dataset
+            q_sql = f"SELECT AVG(salary) FROM {table_name} WHERE region = 'North'"
+            status, q_res = self.req_json(
+                "/api/queries/submit",
+                method="POST",
+                token=user_token,
+                body={"queryText": q_sql, "epsilonCost": 0.5},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(q_res["status"], "Allowed")
+            self.assertEqual(q_res["dataset"], table_name)
+            self.assertIsNotNone(q_res["dpResult"])
+            self.assertAlmostEqual(q_res["budget"]["usedEpsilon"], 0.5, places=3)
+
+            # k-anonymity blocks tiny cohort (< 5 records) on website dataset
+            status, small_res = self.req_json(
+                "/api/queries/submit",
+                method="POST",
+                token=user_token,
+                body={
+                    "queryText": f"SELECT AVG(salary) FROM {table_name} WHERE region = 'Tiny'",
+                    "epsilonCost": 0.5,
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(small_res["status"], "Blocked")
+            self.assertIn("k = 5", small_res["blockReason"])
+
+            # Exact duplicate replay on website dataset is blocked
+            status, dup_res = self.req_json(
+                "/api/queries/submit",
+                method="POST",
+                token=user_token,
+                body={"queryText": q_sql, "epsilonCost": 0.5},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(dup_res["status"], "Blocked")
+
+            # Admin can also save and test a 'website' database connection profile
+            status, db_conn = self.req_json(
+                "/api/admin/database-connections",
+                method="POST",
+                token=admin_token,
+                body={
+                    "name": "Example Open Data Feed",
+                    "engine": "website",
+                    "connectionTarget": "https://data.example.org/salaries.json",
+                    "branch": "Headquarters",
+                },
+            )
+            self.assertEqual(status, 201)
+            self.assertTrue(db_conn["ok"])
+            self.assertTrue(db_conn["test"]["ok"])
+
+        # 4. Also verify HTML table extraction via pasted dataset
+        html_table = (
+            "<html><body><table>"
+            "<tr><th>dept</th><th>budget</th></tr>"
+            "<tr><td>Ops</td><td>10000</td></tr>"
+            "<tr><td>Ops</td><td>12000</td></tr>"
+            "<tr><td>Ops</td><td>11000</td></tr>"
+            "<tr><td>Sales</td><td>15000</td></tr>"
+            "<tr><td>Sales</td><td>16000</td></tr>"
+            "</table></body></html>"
+        )
+        status, html_res = self.req_json(
+            "/api/datasets/connect",
+            method="POST",
+            token=user_token,
+            body={"name": "HTML Ops Table", "sourceType": "paste", "rawData": html_table},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(html_res["dataset"]["format"], "html-table")
+        self.assertEqual(html_res["dataset"]["rowCount"], 5)
+
+    def test_08_admin_access_user_data_and_history(self) -> None:
+        reset_db_for_tests()
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "InitialServerPass#99"
+
+        # 1. Create two users and an Admin
+        _, u1 = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "Target Analyst",
+                "email": "target.user@leaklock.dev",
+                "branch": "East Branch",
+                "password": "TargetUser#2026",
+                "acceptTerms": True,
+            },
+        )
+        u1_id = u1["user"]["id"]
+        u1_token = u1["token"]
+
+        _, u2 = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "Other Analyst",
+                "email": "other.user@leaklock.dev",
+                "branch": "West Branch",
+                "password": "OtherUser#2026",
+                "acceptTerms": True,
+            },
+        )
+        u2_token = u2["token"]
+
+        _, adm = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "Data Governance Admin",
+                        "email": "gov.admin@leaklock.dev",
+                        "branch": "Headquarters",
+                        "password": "GovAdmin#2026",
+                        "passcode": "InitialServerPass#99",
+                    }
+                )
+            },
+        )
+        admin_token = adm["token"]
+
+        # 2. Target user connects a dataset and runs an allowed + blocked query; Other user runs one query
+        status, ds_res = self.req_json(
+            "/api/datasets/connect",
+            method="POST",
+            token=u1_token,
+            body={
+                "name": "Target User CSV",
+                "sourceType": "paste",
+                "rawData": "team,score\nA,90\nA,92\nA,88\nB,85\nB,87",
+            },
+        )
+        self.assertEqual(status, 201)
+
+        _, q1 = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=u1_token,
+            body={
+                "queryText": "SELECT AVG(salary) FROM employees WHERE department = 'Department A'",
+                "epsilonCost": 0.5,
+            },
+        )
+        self.assertEqual(q1["status"], "Allowed")
+
+        _, q1_blocked = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=u1_token,
+            body={
+                "queryText": "SELECT AVG(salary) FROM employees WHERE department = 'Department A' AND role_level = 'Director'",
+                "epsilonCost": 0.4,
+            },
+        )
+        self.assertEqual(q1_blocked["status"], "Blocked")
+
+        _, q2 = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=u2_token,
+            body={"queryText": "SELECT COUNT(*) FROM employees", "epsilonCost": 0.3},
+        )
+        self.assertEqual(q2["status"], "Allowed")
+
+        # 3. Non-admin users are forbidden from inspecting another user's dossier
+        status, forbidden = self.req_json(f"/api/admin/users/{u1_id}", token=u2_token)
+        self.assertEqual(status, 403)
+
+        # 4. Admin fetches target user's complete data & history dossier
+        status, dossier = self.req_json(f"/api/admin/users/{u1_id}", token=admin_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(dossier["user"]["email"], "target.user@leaklock.dev")
+        self.assertEqual(dossier["user"]["branch"], "East Branch")
+        self.assertNotIn("password_hash", dossier["user"])
+        self.assertEqual(dossier["kpis"]["totalQueries"], 2)
+        self.assertEqual(dossier["kpis"]["allowedQueries"], 1)
+        self.assertEqual(dossier["kpis"]["blockedQueries"], 1)
+        self.assertAlmostEqual(dossier["budget"]["usedEpsilon"], 0.5, places=3)
+        self.assertEqual(len(dossier["budgetTransactions"]), 1)
+        self.assertEqual(len(dossier["queries"]), 2)
+        allowed_entry = next(item for item in dossier["queries"] if item["id"] == q1["queryId"])
+        self.assertIsNotNone(allowed_entry["dpResult"])
+        self.assertGreaterEqual(len(dossier["alerts"]), 1)
+        self.assertEqual(len(dossier["datasets"]), 1)
+        self.assertEqual(dossier["datasets"][0]["tableName"], ds_res["dataset"]["tableName"])
+        self.assertGreaterEqual(len(dossier["auditLogs"]), 2)
+
+        # 5. Admin filters /api/admin/queries/history by userId and receives only that user's queries
+        status, user_hist = self.req_json(
+            f"/api/admin/queries/history?userId={u1_id}",
+            token=admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(user_hist["total"], 2)
+        self.assertTrue(all(item["userId"] == u1_id for item in user_hist["items"]))
+        self.assertGreaterEqual(len(user_hist["users"]), 3)
+        filtered_allowed = next(i for i in user_hist["items"] if i["id"] == q1["queryId"])
+        self.assertIsNotNone(filtered_allowed["dpResult"])
+        self.assertFalse(filtered_allowed["sensitiveResultRedacted"])
+
 
 if __name__ == "__main__":
     unittest.main()
