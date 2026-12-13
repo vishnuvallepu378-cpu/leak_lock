@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -12,11 +13,12 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .audit_logger import append_audit_log, get_sanitized_audit_logs, verify_audit_hash_chain
 from .crypto import generate_random_token, hash_password, sha256_hex, verify_password
-from .db import db_write_lock, get_db
+from .db import db_write_lock, get_active_db_path, get_db, switch_database_connection
 from .differential_privacy import compute_differentially_private_result, deduct_privacy_budget_atomic
 from .leakage_detection import assess_leakage_risk
 from .query_parser import evaluate_cohort_and_values, parse_and_validate_analytical_query
@@ -25,6 +27,210 @@ from .query_similarity import analyze_query_similarity
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 GOOGLE_CLIENT_ID_RE = re.compile(r"^\d+-[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com$")
 SAFE_DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$")
+DEFAULT_BRANCHES = ["Headquarters", "North Branch", "South Branch", "East Branch", "West Branch"]
+
+
+def _parse_branch_input(raw: Any) -> tuple[str, str | None]:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "Headquarters", None
+    if not isinstance(raw, str):
+        return "Headquarters", "Branch must be a valid text name."
+    cleaned = raw.strip()
+    if len(cleaned) < 2 or len(cleaned) > 60:
+        return "Headquarters", "Branch name must be between 2 and 60 characters."
+    return cleaned, None
+
+
+def _get_all_branches(db: sqlite3.Connection) -> list[str]:
+    branches = list(DEFAULT_BRANCHES)
+    seen = {b.lower(): b for b in branches}
+    rows = db.execute(
+        """
+        SELECT DISTINCT branch FROM users WHERE branch IS NOT NULL AND TRIM(branch) != ''
+        UNION
+        SELECT DISTINCT branch FROM branch_admin_passcodes WHERE branch IS NOT NULL AND TRIM(branch) != ''
+        """
+    ).fetchall()
+    extra: list[str] = []
+    for r in rows:
+        b = str(r["branch"]).strip()
+        if b.lower() not in seen:
+            seen[b.lower()] = b
+            extra.append(b)
+    return branches + sorted(extra, key=str.lower)
+
+
+def _get_branch_passcodes_summary(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = {
+        r["branch"]: r["updated_at"]
+        for r in db.execute("SELECT branch, updated_at FROM branch_admin_passcodes").fetchall()
+    }
+    return [
+        {
+            "branch": b,
+            "configured": b in rows,
+            "updatedAt": rows.get(b),
+        }
+        for b in _get_all_branches(db)
+    ]
+
+
+def _validate_sqlite_target(raw_target: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return None, "Database path or connection target is required."
+    cleaned = raw_target.strip()
+    if "\x00" in cleaned or len(cleaned) > 200:
+        return None, "Invalid database path."
+    if cleaned == ":memory:":
+        return ":memory:", None
+    active_path = get_active_db_path()
+    if cleaned == active_path:
+        return cleaned, None
+
+    cwd = Path.cwd().resolve()
+    try:
+        candidate = (cwd / cleaned).resolve() if not Path(cleaned).is_absolute() else Path(cleaned).resolve()
+    except OSError:
+        return None, "Invalid database file path."
+
+    in_cwd = candidate == cwd or cwd in candidate.parents
+    in_tmp = str(candidate).startswith("/tmp/")
+    if not (in_cwd or in_tmp):
+        return None, "SQLite database path must reside inside the application workspace or /tmp."
+
+    if candidate.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
+        return None, "SQLite database file must end with .db, .sqlite, or .sqlite3."
+
+    if in_cwd:
+        rel = "./" + str(candidate.relative_to(cwd))
+        return rel, None
+    return str(candidate), None
+
+
+def _parse_tcp_target(raw_target: Any) -> tuple[str | None, int | None, str | None]:
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return None, None, "Host and port are required (e.g., db.internal:5432)."
+    cleaned = raw_target.strip()
+    if "://" in cleaned:
+        parsed = urllib.parse.urlparse(cleaned)
+        host = parsed.hostname
+        port = parsed.port
+        if not port:
+            scheme = (parsed.scheme or "").lower()
+            port = 5432 if "postgres" in scheme else 3306 if "mysql" in scheme else 1433 if "sqlserver" in scheme else None
+    elif ":" in cleaned:
+        host_part, _, port_part = cleaned.rpartition(":")
+        host = host_part.strip("[] ")
+        try:
+            port = int(port_part.strip())
+        except ValueError:
+            port = None
+    else:
+        return None, None, "Specify host:port or a valid database URL."
+
+    if not host or not port or not (1 <= port <= 65535):
+        return None, None, "Valid host and TCP port (1-65535) are required."
+    return host, port, None
+
+
+def _test_database_target(engine: str, raw_target: Any) -> dict[str, Any]:
+    start = time.perf_counter()
+    if engine == "sqlite-memory":
+        conn = sqlite3.connect(":memory:", timeout=5)
+        try:
+            ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
+            integ = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            conn.close()
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return {
+            "ok": True,
+            "engine": "sqlite-memory",
+            "target": ":memory:",
+            "latencyMs": latency_ms,
+            "sqliteVersion": ver,
+            "integrity": integ,
+            "tableCount": 0,
+            "message": f"In-memory SQLite {ver} probe succeeded ({latency_ms} ms).",
+        }
+
+    if engine == "sqlite":
+        target, err = _validate_sqlite_target(raw_target)
+        if err or not target:
+            return {"ok": False, "error": err or "Invalid SQLite path."}
+        try:
+            if target != ":memory:":
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(target, timeout=5)
+            try:
+                ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
+                integ = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                tbl_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            return {
+                "ok": True,
+                "engine": "sqlite",
+                "target": target,
+                "latencyMs": latency_ms,
+                "sqliteVersion": ver,
+                "integrity": integ,
+                "tableCount": tbl_cnt,
+                "message": f"SQLite {ver} connected at {target} ({latency_ms} ms, {tbl_cnt} tables, integrity: {integ}).",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"SQLite connection failed: {exc}"}
+
+    if engine == "tcp":
+        host, port, err = _parse_tcp_target(raw_target)
+        if err or not host or not port:
+            return {"ok": False, "error": err or "Invalid TCP target."}
+        try:
+            with socket.create_connection((host, port), timeout=3):
+                pass
+            latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            return {
+                "ok": True,
+                "engine": "tcp",
+                "target": f"{host}:{port}",
+                "latencyMs": latency_ms,
+                "message": f"TCP endpoint {host}:{port} reachable ({latency_ms} ms). Live analytical storage uses SQLite.",
+            }
+        except OSError as exc:
+            return {"ok": False, "error": f"Unable to reach {host}:{port}: {exc}"}
+
+    return {"ok": False, "error": 'Unsupported engine. Choose "sqlite", "sqlite-memory", or "tcp".'}
+
+
+def _get_active_db_diagnostics(db: sqlite3.Connection) -> dict[str, Any]:
+    active_path = get_active_db_path()
+    sqlite_ver = db.execute("SELECT sqlite_version()").fetchone()[0]
+    journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    table_count = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+    file_size = 0
+    if active_path != ":memory:":
+        try:
+            file_size = Path(active_path).stat().st_size
+        except OSError:
+            file_size = 0
+    return {
+        "engine": "sqlite-memory" if active_path == ":memory:" else "sqlite",
+        "target": active_path,
+        "sqliteVersion": sqlite_ver,
+        "journalMode": str(journal_mode).upper(),
+        "tableCount": table_count,
+        "fileSizeBytes": file_size,
+        "counts": {
+            "users": db.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+            "queries": db.execute("SELECT COUNT(*) FROM queries WHERE deleted_at IS NULL").fetchone()[0],
+            "auditLogs": db.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0],
+            "employees": db.execute("SELECT COUNT(*) FROM protected_employees").fetchone()[0],
+            "branchPasscodes": db.execute("SELECT COUNT(*) FROM branch_admin_passcodes").fetchone()[0],
+        },
+    }
 
 
 @dataclass
@@ -97,7 +303,7 @@ def _create_session(
 def _format_user_response(db: sqlite3.Connection, user_id: int) -> dict[str, Any] | None:
     row = db.execute(
         """
-        SELECT u.id, u.full_name, u.email, u.auth_provider, u.is_active, u.email_verified,
+        SELECT u.id, u.full_name, u.email, u.branch, u.auth_provider, u.is_active, u.email_verified,
                u.avatar_url, u.created_at, r.name as role_name
         FROM users u
         INNER JOIN roles r ON r.id = u.role_id
@@ -111,6 +317,7 @@ def _format_user_response(db: sqlite3.Connection, user_id: int) -> dict[str, Any
         "id": row["id"],
         "fullName": row["full_name"],
         "email": row["email"],
+        "branch": row["branch"] or "Headquarters",
         "role": row["role_name"],
         "authProvider": row["auth_provider"],
         "isActive": bool(row["is_active"]),
@@ -120,7 +327,24 @@ def _format_user_response(db: sqlite3.Connection, user_id: int) -> dict[str, Any
     }
 
 
-def _verify_server_admin_passcode(db: sqlite3.Connection, passcode: Any) -> dict[str, Any]:
+def _verify_server_admin_passcode(
+    db: sqlite3.Connection, passcode: Any, branch: str | None = None
+) -> dict[str, Any]:
+    clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else None
+    if clean_branch:
+        branch_row = db.execute(
+            "SELECT passcode_hash FROM branch_admin_passcodes WHERE branch = ?",
+            (clean_branch,),
+        ).fetchone()
+        if branch_row and branch_row["passcode_hash"]:
+            if not isinstance(passcode, str) or not verify_password(passcode.strip(), branch_row["passcode_hash"]):
+                return {
+                    "configured": True,
+                    "valid": False,
+                    "error": f"Invalid Server Admin Passcode for {clean_branch}.",
+                }
+            return {"configured": True, "valid": True}
+
     configured_passcode = (os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()
     db_row = db.execute(
         "SELECT setting_value FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'"
@@ -233,16 +457,24 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
             db_passcode = db.execute(
                 "SELECT setting_value FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'"
             ).fetchone()
+            branch_passcodes = _get_branch_passcodes_summary(db)
+            global_configured = bool(
+                (db_passcode and db_passcode["setting_value"])
+                or (os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()
+            )
             return HttpResult(
                 200,
                 {
                     "googleClientId": client_id,
                     "googleClientIdInvalid": invalid,
                     "hasAdminAccount": admin_cnt > 0,
-                    "adminPasscodeConfigured": bool(
-                        (db_passcode and db_passcode["setting_value"])
-                        or (os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()
-                    ),
+                    "adminPasscodeConfigured": global_configured
+                    or any(item["configured"] for item in branch_passcodes),
+                    "globalAdminPasscodeConfigured": global_configured,
+                    "branches": [item["branch"] for item in branch_passcodes],
+                    "branchPasscodesConfigured": {
+                        item["branch"]: item["configured"] for item in branch_passcodes
+                    },
                 },
             )
 
@@ -251,9 +483,12 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
         email = body.get("email")
         password = body.get("password")
         accept_terms = body.get("acceptTerms")
+        branch, branch_err = _parse_branch_input(body.get("branch"))
 
         if not isinstance(full_name, str) or len(full_name.strip()) < 2 or len(full_name.strip()) > 100:
             return HttpResult(400, {"error": "Full name must be between 2 and 100 characters."})
+        if branch_err:
+            return HttpResult(400, {"error": branch_err})
         if not isinstance(email, str) or not EMAIL_RE.match(email.strip().lower()):
             return HttpResult(400, {"error": "Enter a valid email address."})
         pw_err = _password_strength_error(password, "Password")
@@ -273,10 +508,10 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
 
             cur = db.execute(
                 """
-                INSERT INTO users (full_name, email, password_hash, role_id, auth_provider, is_active, email_verified, verification_token)
-                VALUES (?, ?, ?, ?, 'local', 1, 0, ?)
+                INSERT INTO users (full_name, email, branch, password_hash, role_id, auth_provider, is_active, email_verified, verification_token)
+                VALUES (?, ?, ?, ?, ?, 'local', 1, 0, ?)
                 """,
-                (full_name.strip(), normalized_email, password_hash, user_role["id"], verification_token),
+                (full_name.strip(), normalized_email, branch, password_hash, user_role["id"], verification_token),
             )
             new_user_id = int(cur.lastrowid)
             db.execute(
@@ -290,7 +525,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                 db,
                 user_id=new_user_id,
                 action="USER_REGISTERED",
-                details={"outcome": "Created", "email": normalized_email, "role": "User", "ip": ctx.ip},
+                details={"outcome": "Created", "email": normalized_email, "branch": branch, "role": "User", "ip": ctx.ip},
             )
             session = _create_session(db, new_user_id, False, ctx.ip, ctx.user_agent)
             return HttpResult(
@@ -337,26 +572,72 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
         email = body.get("email")
         password = body.get("password")
         remember_me = bool(body.get("rememberMe"))
+        expected_role = body.get("expectedRole")
+        raw_branch = body.get("branch")
         if not isinstance(email, str) or not isinstance(password, str):
             return HttpResult(400, {"error": "Email and password are required."})
 
         normalized_email = email.strip().lower()
         with db_write_lock() as db:
             user = db.execute(
-                "SELECT id, password_hash, is_active, auth_provider FROM users WHERE email = ?",
+                """
+                SELECT u.id, u.password_hash, u.is_active, u.auth_provider, u.branch, r.name as role_name
+                FROM users u
+                INNER JOIN roles r ON r.id = u.role_id
+                WHERE u.email = ?
+                """,
                 (normalized_email,),
             ).fetchone()
             if not user or not verify_password(password, user["password_hash"]):
                 return HttpResult(401, {"error": "Invalid email address or password."})
             if not user["is_active"]:
                 return HttpResult(403, {"error": "Your account has been deactivated. Contact an administrator."})
+            if expected_role == "Admin" and user["role_name"] != "Admin":
+                append_audit_log(
+                    db,
+                    user_id=user["id"],
+                    action="ADMIN_LOGIN_DENIED",
+                    details={"outcome": "Blocked", "reason": "Non-admin attempted Admin Sign In", "ip": ctx.ip},
+                )
+                return HttpResult(
+                    403,
+                    {"error": "This account does not have Administrator privileges. Use the Sign In tab instead."},
+                )
+
+            actual_branch = (user["branch"] or "Headquarters").strip()
+            if isinstance(raw_branch, str) and raw_branch.strip():
+                requested_branch = raw_branch.strip()
+                if requested_branch.lower() != actual_branch.lower():
+                    append_audit_log(
+                        db,
+                        user_id=user["id"],
+                        action="LOGIN_BRANCH_MISMATCH",
+                        details={
+                            "outcome": "Blocked",
+                            "requestedBranch": requested_branch,
+                            "actualBranch": actual_branch,
+                            "ip": ctx.ip,
+                        },
+                    )
+                    return HttpResult(
+                        403,
+                        {
+                            "error": f"This account is assigned to {actual_branch}, not {requested_branch}. Select {actual_branch} to sign in."
+                        },
+                    )
 
             session = _create_session(db, user["id"], remember_me, ctx.ip, ctx.user_agent)
             append_audit_log(
                 db,
                 user_id=user["id"],
-                action="USER_LOGIN",
-                details={"outcome": "Success", "provider": "local", "ip": ctx.ip},
+                action="ADMIN_LOGIN" if user["role_name"] == "Admin" else "USER_LOGIN",
+                details={
+                    "outcome": "Success",
+                    "provider": "local",
+                    "role": user["role_name"],
+                    "branch": actual_branch,
+                    "ip": ctx.ip,
+                },
             )
             return HttpResult(
                 200,
@@ -372,6 +653,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
         email = body.get("email")
         password = body.get("password")
         passcode = body.get("passcode")
+        branch, branch_err = _parse_branch_input(body.get("branch"))
 
         with db_write_lock() as db:
             existing_admin = db.execute(
@@ -382,7 +664,10 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                 """
             ).fetchone()["cnt"]
 
-            passcode_check = _verify_server_admin_passcode(db, passcode)
+            if branch_err:
+                return HttpResult(400, {"error": branch_err})
+
+            passcode_check = _verify_server_admin_passcode(db, passcode, branch=branch)
             if passcode_check["configured"]:
                 if not passcode_check["valid"]:
                     return HttpResult(401, {"error": passcode_check.get("error") or "Invalid Server Admin Passcode."})
@@ -396,6 +681,8 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
 
             if not isinstance(full_name, str) or len(full_name.strip()) < 2:
                 return HttpResult(400, {"error": "Administrator full name is required."})
+            if branch_err:
+                return HttpResult(400, {"error": branch_err})
             if not isinstance(email, str) or not EMAIL_RE.match(email.strip().lower()):
                 return HttpResult(400, {"error": "Valid email address is required."})
             if not isinstance(password, str) or len(password) < 8:
@@ -410,19 +697,19 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                 db.execute(
                     """
                     UPDATE users
-                    SET full_name = ?, password_hash = ?, role_id = ?, email_verified = 1, is_active = 1, updated_at = datetime('now')
+                    SET full_name = ?, branch = ?, password_hash = ?, role_id = ?, email_verified = 1, is_active = 1, updated_at = datetime('now')
                     WHERE id = ?
                     """,
-                    (full_name.strip(), password_hash, admin_role["id"], existing_user["id"]),
+                    (full_name.strip(), branch, password_hash, admin_role["id"], existing_user["id"]),
                 )
                 admin_user_id = int(existing_user["id"])
             else:
                 cur = db.execute(
                     """
-                    INSERT INTO users (full_name, email, password_hash, role_id, auth_provider, is_active, email_verified)
-                    VALUES (?, ?, ?, ?, 'local', 1, 1)
+                    INSERT INTO users (full_name, email, branch, password_hash, role_id, auth_provider, is_active, email_verified)
+                    VALUES (?, ?, ?, ?, ?, 'local', 1, 1)
                     """,
-                    (full_name.strip(), normalized_email, password_hash, admin_role["id"]),
+                    (full_name.strip(), normalized_email, branch, password_hash, admin_role["id"]),
                 )
                 admin_user_id = int(cur.lastrowid)
                 db.execute(
@@ -437,7 +724,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                 db,
                 user_id=admin_user_id,
                 action="ADMIN_BOOTSTRAP_CLAIMED",
-                details={"outcome": "Success", "email": normalized_email, "ip": ctx.ip},
+                details={"outcome": "Success", "email": normalized_email, "branch": branch, "ip": ctx.ip},
             )
             session = _create_session(db, admin_user_id, False, ctx.ip, ctx.user_agent)
             return HttpResult(
@@ -592,7 +879,20 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
             return HttpResult(400, {"error": pw_err})
 
         with db_write_lock() as db:
-            passcode_check = _verify_server_admin_passcode(db, passcode)
+            normalized_email = email.strip().lower()
+            target_user = db.execute(
+                """
+                SELECT u.id, u.is_active, u.branch, r.name as role
+                FROM users u
+                INNER JOIN roles r ON r.id = u.role_id
+                WHERE u.email = ?
+                """,
+                (normalized_email,),
+            ).fetchone()
+            target_branch = target_user["branch"] if target_user else (
+                body.get("branch").strip() if isinstance(body.get("branch"), str) and body.get("branch").strip() else None
+            )
+            passcode_check = _verify_server_admin_passcode(db, passcode, branch=target_branch)
             if not passcode_check["configured"] or not passcode_check["valid"]:
                 return HttpResult(
                     401,
@@ -605,16 +905,6 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     },
                 )
 
-            normalized_email = email.strip().lower()
-            target_user = db.execute(
-                """
-                SELECT u.id, u.is_active, r.name as role
-                FROM users u
-                INNER JOIN roles r ON r.id = u.role_id
-                WHERE u.email = ?
-                """,
-                (normalized_email,),
-            ).fetchone()
             if not target_user or not target_user["is_active"]:
                 return HttpResult(404, {"error": "No active account found for that email address."})
 
@@ -1490,7 +1780,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
             users = _row_dicts(
                 db.execute(
                     """
-                    SELECT u.id, u.full_name as fullName, u.email, r.name as role, u.auth_provider as authProvider,
+                    SELECT u.id, u.full_name as fullName, u.email, u.branch as branch, r.name as role, u.auth_provider as authProvider,
                            u.is_active as isActive, u.email_verified as emailVerified, u.created_at as createdAt,
                            pb.total_epsilon as totalEpsilon, pb.used_epsilon as usedEpsilon,
                            (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.deleted_at IS NULL) as queryCount,
@@ -1505,7 +1795,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
             recent_activity = _row_dicts(
                 db.execute(
                     """
-                    SELECT q.id, u.email as userEmail, q.dataset_name as datasetName, q.operation_type as operationType,
+                    SELECT q.id, u.email as userEmail, u.branch as userBranch, q.dataset_name as datasetName, q.operation_type as operationType,
                            q.target_attribute as targetAttribute, q.status, q.similarity_score as similarityScore,
                            q.risk_score as riskScore, q.risk_level as riskLevel, q.epsilon_cost as epsilonCost,
                            q.block_reason as blockReason, q.created_at as createdAt
@@ -1557,6 +1847,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                         "totalEpsilonConsumed": round(float(budget_stats["totalConsumed"]), 4),
                         "securityAlertCount": alert_cnt,
                     },
+                    "branches": _get_all_branches(db),
                     "users": users,
                     "recentActivity": recent_activity,
                     "recentAlerts": recent_alerts,
@@ -1617,6 +1908,28 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     details={"outcome": "Updated", "targetUserId": target_id, "newRole": role, "ip": ctx.ip},
                 )
             return HttpResult(200, {"ok": True})
+
+        m_user_branch = re.fullmatch(r"/api/admin/users/(\d+)/branch", path)
+        if method == "PATCH" and m_user_branch:
+            target_id = int(m_user_branch.group(1))
+            raw_branch = body.get("branch")
+            if target_id <= 0 or not isinstance(raw_branch, str) or not (2 <= len(raw_branch.strip()) <= 60):
+                return HttpResult(400, {"error": "Valid user ID and branch name (2-60 characters) are required."})
+            clean_branch = raw_branch.strip()
+            with db_write_lock() as db:
+                cur = db.execute(
+                    "UPDATE users SET branch = ?, updated_at = datetime('now') WHERE id = ?",
+                    (clean_branch, target_id),
+                )
+                if cur.rowcount == 0:
+                    return HttpResult(404, {"error": "User not found."})
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_USER_BRANCH_UPDATED",
+                    details={"outcome": "Updated", "targetUserId": target_id, "branch": clean_branch, "ip": ctx.ip},
+                )
+            return HttpResult(200, {"ok": True, "branch": clean_branch})
 
         m_user_budget = re.fullmatch(r"/api/admin/users/(\d+)/budget", path)
         if method == "PATCH" and m_user_budget:
@@ -1732,15 +2045,66 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     "envPasscodeActive": bool((os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()),
                     "dbPasscodeSet": bool(row),
                     "updatedAt": row["updated_at"] if row else None,
+                    "branchPasscodes": _get_branch_passcodes_summary(db),
                 },
             )
 
         if method == "POST" and path == "/api/admin/settings/admin-passcode":
             new_passcode = body.get("newPasscode")
+            raw_branch = body.get("branch")
             if not isinstance(new_passcode, str) or len(new_passcode.strip()) < 8:
                 return HttpResult(400, {"error": "Server Admin Passcode must be at least 8 characters long."})
+            clean_passcode = new_passcode.strip()
+
             with db_write_lock() as db:
-                passcode_hash = hash_password(new_passcode.strip())
+                if isinstance(raw_branch, str) and raw_branch.strip():
+                    target_branch, branch_err = _parse_branch_input(raw_branch)
+                    if branch_err:
+                        return HttpResult(400, {"error": branch_err})
+
+                    # Enforce strict uniqueness across all branches
+                    other_rows = db.execute(
+                        "SELECT branch, passcode_hash FROM branch_admin_passcodes WHERE branch != ?",
+                        (target_branch,),
+                    ).fetchall()
+                    for other in other_rows:
+                        if other["passcode_hash"] and verify_password(clean_passcode, other["passcode_hash"]):
+                            return HttpResult(
+                                409,
+                                {
+                                    "error": f"This passcode is already assigned to {other['branch']}. Every branch must have a unique Server Admin Passcode."
+                                },
+                            )
+
+                    passcode_hash = hash_password(clean_passcode)
+                    db.execute(
+                        """
+                        INSERT INTO branch_admin_passcodes (branch, passcode_hash, updated_by, updated_at)
+                        VALUES (?, ?, ?, datetime('now'))
+                        ON CONFLICT(branch) DO UPDATE SET
+                          passcode_hash = excluded.passcode_hash,
+                          updated_by = excluded.updated_by,
+                          updated_at = datetime('now')
+                        """,
+                        (target_branch, passcode_hash, ctx.auth["id"]),
+                    )
+                    append_audit_log(
+                        db,
+                        user_id=ctx.auth["id"],
+                        action="BRANCH_ADMIN_PASSCODE_UPDATED",
+                        details={"outcome": "Updated", "branch": target_branch, "ip": ctx.ip},
+                    )
+                    return HttpResult(
+                        200,
+                        {
+                            "ok": True,
+                            "branch": target_branch,
+                            "branchPasscodes": _get_branch_passcodes_summary(db),
+                            "message": f"Unique Server Admin Passcode saved for {target_branch}.",
+                        },
+                    )
+
+                passcode_hash = hash_password(clean_passcode)
                 db.execute(
                     """
                     INSERT INTO system_settings (setting_key, setting_value, updated_at)
@@ -1763,6 +2127,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     "ok": True,
                     "envPasscodeActive": bool((os.environ.get("LEAKLOCK_ADMIN_PASSCODE") or "").strip()),
                     "dbPasscodeSet": True,
+                    "branchPasscodes": _get_branch_passcodes_summary(get_db()),
                     "message": "Server Admin Passcode updated. The new passcode is now active.",
                 },
             )
@@ -1830,6 +2195,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     pass
             status = _get_query_param(ctx, "status", "ALL").strip()
             risk = _get_query_param(ctx, "risk", "ALL").strip()
+            branch = _get_query_param(ctx, "branch", "ALL").strip()
             date_from = _get_query_param(ctx, "dateFrom", "").strip()
             date_to = _get_query_param(ctx, "dateTo", "").strip()
             try:
@@ -1846,15 +2212,18 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
             params: list[Any] = []
             if search:
                 where_parts.append(
-                    "(q.query_text LIKE ? OR q.target_attribute LIKE ? OR u.email LIKE ? OR u.full_name LIKE ?)"
+                    "(q.query_text LIKE ? OR q.target_attribute LIKE ? OR u.email LIKE ? OR u.full_name LIKE ? OR u.branch LIKE ?)"
                 )
-                params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"])
+                params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"])
             if status in ("Allowed", "Blocked"):
                 where_parts.append("q.status = ?")
                 params.append(status)
             if risk in ("Low", "Medium", "High", "Critical"):
                 where_parts.append("q.risk_level = ?")
                 params.append(risk)
+            if branch and branch != "ALL":
+                where_parts.append("u.branch = ?")
+                params.append(branch)
             if date_from:
                 where_parts.append("date(q.created_at) >= date(?)")
                 params.append(date_from)
@@ -1875,7 +2244,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
 
             rows = db.execute(
                 f"""
-                SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name,
+                SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name, u.branch as user_branch,
                        q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
                        q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
                        q.noisy_result_json, q.recommended_action, q.created_at
@@ -1897,6 +2266,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                         "userId": r["user_id"],
                         "userEmail": r["user_email"],
                         "userName": r["user_name"],
+                        "userBranch": r["user_branch"] or "Headquarters",
                         "datasetName": r["dataset_name"],
                         "queryText": r["query_text"],
                         "operationType": r["operation_type"],
@@ -1921,6 +2291,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     "page": page,
                     "pageSize": page_size,
                     "totalPages": max(1, (total + page_size - 1) // page_size),
+                    "branches": _get_all_branches(db),
                     "items": items,
                 },
             )
@@ -2030,7 +2401,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
             db = get_db()
             row = db.execute(
                 """
-                SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name,
+                SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name, u.branch as user_branch,
                        q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
                        q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
                        q.noisy_result_json, q.recommended_action, q.created_at
@@ -2067,6 +2438,7 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                         "userId": row["user_id"],
                         "userEmail": row["user_email"],
                         "userName": row["user_name"],
+                        "userBranch": row["user_branch"] or "Headquarters",
                         "datasetName": row["dataset_name"],
                         "queryText": row["query_text"],
                         "operationType": row["operation_type"],
@@ -2086,5 +2458,232 @@ def dispatch_api(ctx: RequestContext) -> HttpResult:
                     "similarities": similarities,
                 },
             )
+
+        if method == "GET" and path == "/api/admin/database-connections":
+            db = get_db()
+            rows = db.execute(
+                """
+                SELECT id, name, engine, connection_target, branch, status, is_active,
+                       last_latency_ms, last_tested_at, created_at, updated_at
+                FROM database_connections
+                ORDER BY is_active DESC, id ASC
+                """
+            ).fetchall()
+            connections = [
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "engine": r["engine"],
+                    "connectionTarget": r["connection_target"],
+                    "branch": r["branch"],
+                    "status": r["status"],
+                    "isActive": bool(r["is_active"]),
+                    "lastLatencyMs": r["last_latency_ms"],
+                    "lastTestedAt": r["last_tested_at"],
+                    "createdAt": r["created_at"],
+                    "updatedAt": r["updated_at"],
+                }
+                for r in rows
+            ]
+            return HttpResult(
+                200,
+                {
+                    "active": _get_active_db_diagnostics(db),
+                    "connections": connections,
+                    "branches": _get_all_branches(db),
+                },
+            )
+
+        if method == "POST" and path == "/api/admin/database-connections/test":
+            conn_id = body.get("id")
+            if conn_id is not None:
+                try:
+                    cid = int(conn_id)
+                except (TypeError, ValueError):
+                    return HttpResult(400, {"error": "Invalid connection ID."})
+                with db_write_lock() as db:
+                    row = db.execute(
+                        "SELECT id, engine, connection_target, is_active FROM database_connections WHERE id = ?",
+                        (cid,),
+                    ).fetchone()
+                    if not row:
+                        return HttpResult(404, {"error": "Database connection not found."})
+                    result = _test_database_target(row["engine"], row["connection_target"])
+                    next_status = "Connected" if row["is_active"] else ("Reachable" if result["ok"] else "Error")
+                    db.execute(
+                        """
+                        UPDATE database_connections
+                        SET status = ?, last_latency_ms = ?, last_tested_at = datetime('now'), updated_at = datetime('now')
+                        WHERE id = ?
+                        """,
+                        (next_status, result.get("latencyMs"), cid),
+                    )
+                    if not result["ok"]:
+                        return HttpResult(400, result)
+                    return HttpResult(200, result)
+
+            engine = str(body.get("engine") or "sqlite").strip()
+            target = body.get("connectionTarget")
+            result = _test_database_target(engine, target)
+            if not result["ok"]:
+                return HttpResult(400, result)
+            return HttpResult(200, result)
+
+        if method == "POST" and path == "/api/admin/database-connections":
+            name = body.get("name")
+            engine = str(body.get("engine") or "sqlite").strip()
+            raw_target = body.get("connectionTarget")
+            raw_branch = body.get("branch")
+
+            if not isinstance(name, str) or not (2 <= len(name.strip()) <= 80):
+                return HttpResult(400, {"error": "Connection name must be between 2 and 80 characters."})
+            if engine not in ("sqlite", "sqlite-memory", "tcp"):
+                return HttpResult(400, {"error": 'Engine must be "sqlite", "sqlite-memory", or "tcp".'})
+
+            branch_label = "All Branches"
+            if isinstance(raw_branch, str) and raw_branch.strip() and raw_branch.strip() != "All Branches":
+                branch_label, b_err = _parse_branch_input(raw_branch)
+                if b_err:
+                    return HttpResult(400, {"error": b_err})
+
+            if engine == "sqlite-memory":
+                normalized_target = ":memory:"
+            elif engine == "sqlite":
+                normalized_target, t_err = _validate_sqlite_target(raw_target)
+                if t_err or not normalized_target:
+                    return HttpResult(400, {"error": t_err or "Invalid SQLite database path."})
+            else:
+                host, port, t_err = _parse_tcp_target(raw_target)
+                if t_err or not host or not port:
+                    return HttpResult(400, {"error": t_err or "Invalid host:port."})
+                normalized_target = f"{host}:{port}"
+
+            test_res = _test_database_target(engine, normalized_target)
+            with db_write_lock() as db:
+                dup = db.execute(
+                    "SELECT id FROM database_connections WHERE connection_target = ? AND engine = ?",
+                    (normalized_target, engine),
+                ).fetchone()
+                if dup:
+                    return HttpResult(409, {"error": "A database connection profile for this target already exists."})
+                status_label = "Reachable" if test_res.get("ok") else "Saved"
+                cur = db.execute(
+                    """
+                    INSERT INTO database_connections
+                    (name, engine, connection_target, branch, status, is_active, last_latency_ms, last_tested_at, created_by)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, datetime('now'), ?)
+                    """,
+                    (
+                        name.strip(),
+                        engine,
+                        normalized_target,
+                        branch_label,
+                        status_label,
+                        test_res.get("latencyMs"),
+                        ctx.auth["id"],
+                    ),
+                )
+                new_id = int(cur.lastrowid)
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_DATABASE_CONNECTION_CREATED",
+                    details={
+                        "outcome": "Created",
+                        "connectionId": new_id,
+                        "name": name.strip(),
+                        "engine": engine,
+                        "target": normalized_target,
+                        "branch": branch_label,
+                        "ip": ctx.ip,
+                    },
+                )
+                return HttpResult(
+                    201,
+                    {
+                        "ok": True,
+                        "id": new_id,
+                        "test": test_res,
+                        "message": f"Database connection \"{name.strip()}\" saved.",
+                    },
+                )
+
+        m_db_activate = re.fullmatch(r"/api/admin/database-connections/(\d+)/activate", path)
+        if method == "POST" and m_db_activate:
+            conn_id = int(m_db_activate.group(1))
+            if conn_id <= 0:
+                return HttpResult(400, {"error": "Invalid connection ID."})
+            with db_write_lock() as db:
+                row = db.execute(
+                    "SELECT id, name, engine, connection_target FROM database_connections WHERE id = ?",
+                    (conn_id,),
+                ).fetchone()
+                if not row:
+                    return HttpResult(404, {"error": "Database connection not found."})
+                if row["engine"] not in ("sqlite", "sqlite-memory"):
+                    return HttpResult(
+                        400,
+                        {
+                            "error": "Only SQLite file or In-Memory connections can be activated as live storage; TCP endpoints are reachability profiles."
+                        },
+                    )
+                target_path = row["connection_target"]
+                if row["engine"] == "sqlite":
+                    validated, t_err = _validate_sqlite_target(target_path)
+                    if t_err or not validated:
+                        return HttpResult(400, {"error": t_err or "Invalid SQLite path."})
+                    target_path = validated
+                conn_name = row["name"]
+                new_db = switch_database_connection(
+                    target_path,
+                    preserve_user_id=ctx.auth["id"],
+                    preserve_session_id=ctx.auth["sessionId"],
+                )
+                append_audit_log(
+                    new_db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_DATABASE_CONNECTION_ACTIVATED",
+                    details={
+                        "outcome": "Connected",
+                        "name": conn_name,
+                        "target": target_path,
+                        "ip": ctx.ip,
+                    },
+                )
+                active_row = new_db.execute(
+                    "SELECT id FROM database_connections WHERE is_active = 1 LIMIT 1"
+                ).fetchone()
+                return HttpResult(
+                    200,
+                    {
+                        "ok": True,
+                        "activeConnectionId": active_row["id"] if active_row else None,
+                        "active": _get_active_db_diagnostics(new_db),
+                        "message": f'Switched active Leak Lock database to "{conn_name}" ({target_path}).',
+                    },
+                )
+
+        m_db_del = re.fullmatch(r"/api/admin/database-connections/(\d+)", path)
+        if method == "DELETE" and m_db_del:
+            conn_id = int(m_db_del.group(1))
+            if conn_id <= 0:
+                return HttpResult(400, {"error": "Invalid connection ID."})
+            with db_write_lock() as db:
+                row = db.execute(
+                    "SELECT id, name, is_active FROM database_connections WHERE id = ?",
+                    (conn_id,),
+                ).fetchone()
+                if not row:
+                    return HttpResult(404, {"error": "Database connection not found."})
+                if row["is_active"]:
+                    return HttpResult(400, {"error": "Cannot delete the currently active database connection."})
+                db.execute("DELETE FROM database_connections WHERE id = ?", (conn_id,))
+                append_audit_log(
+                    db,
+                    user_id=ctx.auth["id"],
+                    action="ADMIN_DATABASE_CONNECTION_DELETED",
+                    details={"outcome": "Deleted", "connectionId": conn_id, "name": row["name"], "ip": ctx.ip},
+                )
+                return HttpResult(200, {"ok": True})
 
     return HttpResult(404, {"error": "API endpoint not found."})

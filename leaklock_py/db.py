@@ -9,7 +9,14 @@ from typing import Iterator
 
 _db_lock = threading.RLock()
 _active_db: sqlite3.Connection | None = None
+_active_db_path: str | None = None
 _initialized = False
+
+
+def get_active_db_path() -> str:
+    if _active_db_path:
+        return _active_db_path
+    return os.environ.get("LEAKLOCK_DB_PATH") or str(Path.cwd() / "data" / "leaklock.db")
 
 
 def _configure_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
@@ -20,7 +27,7 @@ def _configure_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
 
 
 def get_db(override_path: str | None = None) -> sqlite3.Connection:
-    global _active_db, _initialized
+    global _active_db, _active_db_path, _initialized
     with _db_lock:
         if override_path:
             if _active_db is not None:
@@ -33,6 +40,7 @@ def get_db(override_path: str | None = None) -> sqlite3.Connection:
             _active_db = _configure_connection(
                 sqlite3.connect(override_path, check_same_thread=False, isolation_level=None)
             )
+            _active_db_path = override_path
             _initialized = False
             _init_schema(_active_db)
             _seed_reference_data(_active_db)
@@ -46,6 +54,7 @@ def get_db(override_path: str | None = None) -> sqlite3.Connection:
             _active_db = _configure_connection(
                 sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
             )
+            _active_db_path = db_path
 
         if not _initialized:
             _init_schema(_active_db)
@@ -56,7 +65,7 @@ def get_db(override_path: str | None = None) -> sqlite3.Connection:
 
 
 def reset_db_for_tests(test_db: sqlite3.Connection | None = None) -> sqlite3.Connection:
-    global _active_db, _initialized
+    global _active_db, _active_db_path, _initialized
     with _db_lock:
         if _active_db is not None and _active_db is not test_db:
             try:
@@ -66,11 +75,170 @@ def reset_db_for_tests(test_db: sqlite3.Connection | None = None) -> sqlite3.Con
         if test_db is None:
             test_db = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
         _active_db = _configure_connection(test_db)
+        _active_db_path = ":memory:"
         _initialized = False
         _init_schema(_active_db)
         _seed_reference_data(_active_db)
         _initialized = True
         return _active_db
+
+
+def switch_database_connection(
+    target_path: str,
+    preserve_user_id: int | None = None,
+    preserve_session_id: int | None = None,
+) -> sqlite3.Connection:
+    global _active_db, _active_db_path, _initialized
+    with _db_lock:
+        prev_db = get_db()
+        admin_user_row = None
+        admin_budget_row = None
+        session_row = None
+        saved_connections: list[dict[str, object]] = []
+        saved_passcodes: list[dict[str, object]] = []
+
+        if preserve_user_id:
+            admin_user_row = prev_db.execute(
+                "SELECT full_name, email, password_hash, auth_provider, google_sub, is_active, email_verified, avatar_url, branch FROM users WHERE id = ?",
+                (preserve_user_id,),
+            ).fetchone()
+            admin_budget_row = prev_db.execute(
+                "SELECT total_epsilon, used_epsilon, max_query_epsilon FROM privacy_budgets WHERE user_id = ?",
+                (preserve_user_id,),
+            ).fetchone()
+        if preserve_session_id:
+            session_row = prev_db.execute(
+                "SELECT token_hash, remember_me, ip_address, user_agent, expires_at FROM user_sessions WHERE id = ? AND revoked_at IS NULL",
+                (preserve_session_id,),
+            ).fetchone()
+
+        saved_connections = [
+            dict(r)
+            for r in prev_db.execute(
+                "SELECT name, engine, connection_target, branch, status, last_latency_ms, last_tested_at FROM database_connections ORDER BY id ASC"
+            ).fetchall()
+        ]
+        saved_passcodes = [
+            dict(r)
+            for r in prev_db.execute(
+                "SELECT branch, passcode_hash, updated_at FROM branch_admin_passcodes"
+            ).fetchall()
+        ]
+
+        new_db = get_db(override_path=target_path)
+
+        if admin_user_row:
+            admin_role = new_db.execute("SELECT id FROM roles WHERE name = 'Admin'").fetchone()
+            existing_target = new_db.execute(
+                "SELECT id FROM users WHERE email = ?", (admin_user_row["email"],)
+            ).fetchone()
+            if existing_target:
+                new_user_id = int(existing_target["id"])
+                new_db.execute(
+                    """
+                    UPDATE users
+                    SET full_name = ?, password_hash = ?, role_id = ?, is_active = 1, email_verified = 1,
+                        avatar_url = ?, branch = ?, updated_at = datetime('now')
+                    WHERE id = ?
+                    """,
+                    (
+                        admin_user_row["full_name"],
+                        admin_user_row["password_hash"],
+                        admin_role["id"],
+                        admin_user_row["avatar_url"],
+                        admin_user_row["branch"],
+                        new_user_id,
+                    ),
+                )
+            else:
+                cur = new_db.execute(
+                    """
+                    INSERT INTO users (full_name, email, password_hash, role_id, auth_provider, google_sub, is_active, email_verified, avatar_url, branch)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+                    """,
+                    (
+                        admin_user_row["full_name"],
+                        admin_user_row["email"],
+                        admin_user_row["password_hash"],
+                        admin_role["id"],
+                        admin_user_row["auth_provider"],
+                        admin_user_row["google_sub"],
+                        admin_user_row["avatar_url"],
+                        admin_user_row["branch"],
+                    ),
+                )
+                new_user_id = int(cur.lastrowid)
+
+            if admin_budget_row:
+                new_db.execute(
+                    """
+                    INSERT OR IGNORE INTO privacy_budgets (user_id, total_epsilon, used_epsilon, max_query_epsilon)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        new_user_id,
+                        admin_budget_row["total_epsilon"],
+                        admin_budget_row["used_epsilon"],
+                        admin_budget_row["max_query_epsilon"],
+                    ),
+                )
+            if session_row:
+                new_db.execute(
+                    """
+                    INSERT OR IGNORE INTO user_sessions (user_id, token_hash, remember_me, ip_address, user_agent, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_user_id,
+                        session_row["token_hash"],
+                        session_row["remember_me"],
+                        session_row["ip_address"],
+                        session_row["user_agent"],
+                        session_row["expires_at"],
+                    ),
+                )
+
+        for pc in saved_passcodes:
+            new_db.execute(
+                """
+                INSERT OR IGNORE INTO branch_admin_passcodes (branch, passcode_hash, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (pc["branch"], pc["passcode_hash"], pc["updated_at"]),
+            )
+
+        for conn in saved_connections:
+            exists = new_db.execute(
+                "SELECT id FROM database_connections WHERE connection_target = ?",
+                (conn["connection_target"],),
+            ).fetchone()
+            if not exists:
+                new_db.execute(
+                    """
+                    INSERT INTO database_connections (name, engine, connection_target, branch, status, is_active, last_latency_ms, last_tested_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        conn["name"],
+                        conn["engine"],
+                        conn["connection_target"],
+                        conn["branch"],
+                        conn["status"],
+                        conn["last_latency_ms"],
+                        conn["last_tested_at"],
+                    ),
+                )
+
+        new_db.execute("UPDATE database_connections SET is_active = 0")
+        new_db.execute(
+            """
+            UPDATE database_connections
+            SET is_active = 1, status = 'Connected', last_tested_at = datetime('now'), updated_at = datetime('now')
+            WHERE connection_target = ?
+            """,
+            (target_path,),
+        )
+        return new_db
 
 
 @contextmanager
@@ -104,6 +272,7 @@ def _init_schema(db: sqlite3.Connection) -> None:
           email_verified INTEGER NOT NULL DEFAULT 0,
           verification_token TEXT,
           avatar_url TEXT NOT NULL DEFAULT '',
+          branch TEXT NOT NULL DEFAULT 'Headquarters',
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now')),
           FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE RESTRICT
@@ -277,8 +446,36 @@ def _init_schema(db: sqlite3.Connection) -> None:
           FOREIGN KEY (resolved_by) REFERENCES users(id) ON DELETE SET NULL
         );
         CREATE INDEX IF NOT EXISTS idx_passcode_req_status ON passcode_reset_requests(status, created_at);
+
+        CREATE TABLE IF NOT EXISTS branch_admin_passcodes (
+          branch TEXT PRIMARY KEY,
+          passcode_hash TEXT NOT NULL,
+          updated_by INTEGER,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS database_connections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          engine TEXT NOT NULL DEFAULT 'sqlite',
+          connection_target TEXT NOT NULL,
+          branch TEXT NOT NULL DEFAULT 'All Branches',
+          status TEXT NOT NULL DEFAULT 'Saved',
+          is_active INTEGER NOT NULL DEFAULT 0,
+          last_latency_ms REAL,
+          last_tested_at TEXT,
+          created_by INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+        );
         """
     )
+
+    user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+    if "branch" not in user_cols:
+        db.execute("ALTER TABLE users ADD COLUMN branch TEXT NOT NULL DEFAULT 'Headquarters'")
 
     cols = {row["name"] for row in db.execute("PRAGMA table_info(queries)").fetchall()}
     if "deleted_at" not in cols:
@@ -301,6 +498,27 @@ def _seed_reference_data(db: sqlite3.Connection) -> None:
         "UPDATE users SET avatar_url = '' WHERE avatar_url = ?",
         ("/src/assets/images/analyst_avatar_1797061080018.jpg",),
     )
+
+    active_path = get_active_db_path()
+    existing_conn = db.execute(
+        "SELECT id FROM database_connections WHERE connection_target = ?", (active_path,)
+    ).fetchone()
+    if not existing_conn:
+        engine_type = "sqlite-memory" if active_path == ":memory:" else "sqlite"
+        db.execute("UPDATE database_connections SET is_active = 0")
+        db.execute(
+            """
+            INSERT INTO database_connections (name, engine, connection_target, branch, status, is_active, last_tested_at)
+            VALUES (?, ?, ?, 'All Branches', 'Connected', 1, datetime('now'))
+            """,
+            ("Primary Leak Lock Database", engine_type, active_path),
+        )
+    else:
+        db.execute("UPDATE database_connections SET is_active = 0 WHERE connection_target != ?", (active_path,))
+        db.execute(
+            "UPDATE database_connections SET is_active = 1, status = 'Connected' WHERE id = ?",
+            (existing_conn["id"],),
+        )
 
     emp_count = db.execute("SELECT COUNT(*) as cnt FROM protected_employees").fetchone()["cnt"]
     if emp_count == 0:

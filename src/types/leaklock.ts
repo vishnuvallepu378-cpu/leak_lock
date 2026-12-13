@@ -15,6 +15,7 @@ export interface AuthUser {
   id: number;
   fullName: string;
   email: string;
+  branch?: string;
   role: UserRole;
   authProvider: string;
   isActive: boolean;
@@ -28,6 +29,49 @@ export interface AuthConfig {
   googleClientIdInvalid: boolean;
   hasAdminAccount: boolean;
   adminPasscodeConfigured: boolean;
+  globalAdminPasscodeConfigured?: boolean;
+  branches?: string[];
+  branchPasscodesConfigured?: Record<string, boolean>;
+}
+
+export interface BranchPasscodeStatus {
+  branch: string;
+  configured: boolean;
+  updatedAt: string | null;
+}
+
+export interface DatabaseConnectionItem {
+  id: number;
+  name: string;
+  engine: 'sqlite' | 'sqlite-memory' | 'tcp';
+  connectionTarget: string;
+  branch: string;
+  status: string;
+  isActive: boolean;
+  lastLatencyMs: number | null;
+  lastTestedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DatabaseConnectionsResponse {
+  active: {
+    engine: string;
+    target: string;
+    sqliteVersion: string;
+    journalMode: string;
+    tableCount: number;
+    fileSizeBytes: number;
+    counts: {
+      users: number;
+      queries: number;
+      auditLogs: number;
+      employees: number;
+      branchPasscodes: number;
+    };
+  };
+  connections: DatabaseConnectionItem[];
+  branches: string[];
 }
 
 export interface DpResult {
@@ -100,6 +144,7 @@ export interface QueryHistoryItem {
   userId?: number;
   userEmail?: string;
   userName?: string;
+  userBranch?: string;
   datasetName: string;
   queryText: string;
   operationType: string;
@@ -122,6 +167,7 @@ export interface QueryHistoryResponse {
   page: number;
   pageSize: number;
   totalPages: number;
+  branches?: string[];
   items: QueryHistoryItem[];
 }
 
@@ -198,6 +244,7 @@ export interface AdminUserSummary {
   id: number;
   fullName: string;
   email: string;
+  branch?: string;
   role: UserRole;
   authProvider: string;
   isActive: number;
@@ -231,10 +278,12 @@ export interface AdminOverviewResponse {
     totalEpsilonConsumed: number;
     securityAlertCount: number;
   };
+  branches?: string[];
   users: AdminUserSummary[];
   recentActivity: Array<{
     id: number;
     userEmail: string;
+    userBranch?: string;
     datasetName: string;
     operationType: string;
     targetAttribute: string;

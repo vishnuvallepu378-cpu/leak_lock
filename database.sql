@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS users (
   email_verified INTEGER NOT NULL DEFAULT 0,
   verification_token TEXT,
   avatar_url TEXT NOT NULL DEFAULT '',
+  branch TEXT NOT NULL DEFAULT 'Headquarters',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE RESTRICT
@@ -165,4 +166,28 @@ CREATE TABLE IF NOT EXISTS passcode_reset_requests (
   resolved_at TEXT,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
   FOREIGN KEY (resolved_by) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS branch_admin_passcodes (
+  branch TEXT PRIMARY KEY,
+  passcode_hash TEXT NOT NULL,
+  updated_by INTEGER,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS database_connections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  engine TEXT NOT NULL DEFAULT 'sqlite',
+  connection_target TEXT NOT NULL,
+  branch TEXT NOT NULL DEFAULT 'All Branches',
+  status TEXT NOT NULL DEFAULT 'Saved',
+  is_active INTEGER NOT NULL DEFAULT 0,
+  last_latency_ms REAL,
+  last_tested_at TEXT,
+  created_by INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 );

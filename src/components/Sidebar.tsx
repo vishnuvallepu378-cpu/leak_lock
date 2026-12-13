@@ -128,7 +128,7 @@ export function Sidebar({
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs font-medium text-white">{user.fullName}</p>
             <p className="truncate text-[11px] text-slate-400">
-              {user.role} · {user.email}
+              {user.role} · {user.branch || 'Headquarters'}
             </p>
           </div>
         </div>

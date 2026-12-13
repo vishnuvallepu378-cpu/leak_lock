@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
-import { apiFetch, setAuthToken } from './api/client.ts';
+import { apiFetch, getAuthToken, setAuthToken } from './api/client.ts';
 import type { AuthUser, DashboardSummaryResponse, NavTab } from './types/leaklock.ts';
 import { AuthViews } from './components/AuthViews.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -15,12 +15,38 @@ import { AdminDashboard } from './components/AdminDashboard.tsx';
 
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [restoringSession, setRestoringSession] = useState(() => Boolean(getAuthToken()));
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [summary, setSummary] = useState<DashboardSummaryResponse | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const existingToken = getAuthToken();
+    if (!existingToken) {
+      setRestoringSession(false);
+      return;
+    }
+    let active = true;
+    apiFetch<{ user: AuthUser }>('/api/auth/me')
+      .then((res) => {
+        if (!active) return;
+        setUser(res.user);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthToken(null);
+        setUser(null);
+      })
+      .finally(() => {
+        if (active) setRestoringSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const loadSummary = useCallback(async () => {
     setSummaryLoading(true);
@@ -41,10 +67,10 @@ export default function App() {
   }, [user, loadSummary]);
 
   const handleAuthenticated = useCallback(
-    (nextUser: AuthUser, token: string, notice?: string | null) => {
+    (nextUser: AuthUser, token: string, notice?: string | null, preferredTab?: NavTab) => {
       setAuthToken(token);
       setUser(nextUser);
-      setActiveTab('dashboard');
+      setActiveTab(preferredTab === 'admin' && nextUser.role === 'Admin' ? 'admin' : 'dashboard');
       setVerificationNotice(notice || null);
     },
     []
@@ -60,6 +86,14 @@ export default function App() {
     setUser(null);
     setSummary(null);
     setVerificationNotice(null);
+  }
+
+  if (restoringSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F4F6FA] text-xs text-slate-500">
+        Verifying active session...
+      </div>
+    );
   }
 
   if (!user) {

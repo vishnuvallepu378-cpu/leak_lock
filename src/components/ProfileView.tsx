@@ -234,7 +234,7 @@ export function ProfileView({ user, onUserUpdated, onNavigateAdmin }: ProfileVie
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3 text-xs">
+          <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
               <span className="text-slate-500">Email</span>
               <p className="mt-0.5 font-medium text-slate-900 truncate">{user.email}</p>
@@ -242,6 +242,12 @@ export function ProfileView({ user, onUserUpdated, onNavigateAdmin }: ProfileVie
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
               <span className="text-slate-500">Assigned Role</span>
               <p className="mt-0.5 font-medium text-slate-900">{user.role}</p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <span className="text-slate-500">Assigned Branch</span>
+              <p className="mt-0.5 font-medium text-slate-900 truncate">
+                {user.branch || 'Headquarters'}
+              </p>
             </div>
           </div>
 

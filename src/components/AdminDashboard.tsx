@@ -2,12 +2,15 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Database,
   Download,
   Eye,
   EyeOff,
   History,
   KeyRound,
   Lock,
+  Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Users,
@@ -20,6 +23,8 @@ import type {
   AuditChainVerification,
   AuditLogEntry,
   AuthUser,
+  BranchPasscodeStatus,
+  DatabaseConnectionsResponse,
 } from '../types/leaklock.ts';
 
 interface AdminDashboardProps {
@@ -28,7 +33,24 @@ interface AdminDashboardProps {
   onOpenFullHistory: () => void;
 }
 
-type AdminTab = 'users' | 'queries' | 'audit';
+type AdminTab = 'users' | 'queries' | 'audit' | 'database';
+
+const DEFAULT_BRANCHES = [
+  'Headquarters',
+  'North Branch',
+  'South Branch',
+  'East Branch',
+  'West Branch',
+];
+
+function generateUniquePasscodeSample(branch: string): string {
+  const prefix = branch.replace(/[^A-Za-z0-9]/g, '').slice(0, 6) || 'Branch';
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const rand = new Uint8Array(6);
+  crypto.getRandomValues(rand);
+  const suffix = Array.from(rand, (b) => chars[b % chars.length]).join('');
+  return `${prefix}#${suffix}9`;
+}
 
 export function AdminDashboard({
   currentUser,
@@ -36,15 +58,28 @@ export function AdminDashboard({
   onOpenFullHistory,
 }: AdminDashboardProps) {
   const [tab, setTab] = useState<AdminTab>('users');
+  const [activityBranchFilter, setActivityBranchFilter] = useState('ALL');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [verification, setVerification] = useState<AuditChainVerification | null>(null);
+  const [dbData, setDbData] = useState<DatabaseConnectionsResponse | null>(null);
 
   const [envPasscodeActive, setEnvPasscodeActive] = useState(false);
   const [dbPasscodeSet, setDbPasscodeSet] = useState(false);
   const [passcodeUpdatedAt, setPasscodeUpdatedAt] = useState<string | null>(null);
+  const [branchPasscodes, setBranchPasscodes] = useState<BranchPasscodeStatus[]>([]);
+  const [selectedPasscodeBranch, setSelectedPasscodeBranch] = useState('Headquarters');
+  const [newBranchPasscode, setNewBranchPasscode] = useState('');
+  const [showBranchPasscode, setShowBranchPasscode] = useState(false);
   const [newServerPasscode, setNewServerPasscode] = useState('');
   const [showServerPasscode, setShowServerPasscode] = useState(false);
+
+  const [dbName, setDbName] = useState('');
+  const [dbEngine, setDbEngine] = useState<'sqlite' | 'sqlite-memory' | 'tcp'>('sqlite');
+  const [dbTarget, setDbTarget] = useState('./data/branch_vault.db');
+  const [dbBranch, setDbBranch] = useState('All Branches');
+  const [dbTestMsg, setDbTestMsg] = useState<string | null>(null);
+  const [testingDb, setTestingDb] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -63,7 +98,7 @@ export function AdminDashboard({
     setLoading(true);
     setError(null);
     try {
-      const [ov, audit, setting] = await Promise.all([
+      const [ov, audit, setting, dbRes] = await Promise.all([
         apiFetch<AdminOverviewResponse>('/api/admin/overview'),
         apiFetch<{ logs: AuditLogEntry[]; verification: AuditChainVerification }>(
           '/api/admin/audit-logs'
@@ -72,7 +107,9 @@ export function AdminDashboard({
           envPasscodeActive: boolean;
           dbPasscodeSet: boolean;
           updatedAt: string | null;
+          branchPasscodes?: BranchPasscodeStatus[];
         }>('/api/admin/settings/admin-passcode'),
+        apiFetch<DatabaseConnectionsResponse>('/api/admin/database-connections'),
       ]);
       setOverview(ov);
       setAuditLogs(audit.logs || []);
@@ -80,6 +117,8 @@ export function AdminDashboard({
       setEnvPasscodeActive(setting.envPasscodeActive);
       setDbPasscodeSet(setting.dbPasscodeSet);
       setPasscodeUpdatedAt(setting.updatedAt);
+      setBranchPasscodes(setting.branchPasscodes || []);
+      setDbData(dbRes);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load Admin Console.');
     } finally {
@@ -103,6 +142,21 @@ export function AdminDashboard({
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update role.');
+    }
+  }
+
+  async function handleBranchChange(user: AdminUserSummary, branch: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/admin/users/${user.id}/branch`, {
+        method: 'PATCH',
+        body: JSON.stringify({ branch }),
+      });
+      setNotice(`Assigned ${user.email} to ${branch}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update branch.');
     }
   }
 
@@ -185,6 +239,7 @@ export function AdminDashboard({
       const res = await apiFetch<{
         envPasscodeActive: boolean;
         dbPasscodeSet: boolean;
+        branchPasscodes?: BranchPasscodeStatus[];
         message: string;
       }>('/api/admin/settings/admin-passcode', {
         method: 'POST',
@@ -192,6 +247,7 @@ export function AdminDashboard({
       });
       setEnvPasscodeActive(res.envPasscodeActive);
       setDbPasscodeSet(res.dbPasscodeSet);
+      if (res.branchPasscodes) setBranchPasscodes(res.branchPasscodes);
       setNewServerPasscode('');
       setNotice(res.message);
       await loadAll();
@@ -199,6 +255,138 @@ export function AdminDashboard({
       setError(err instanceof Error ? err.message : 'Unable to update Server Admin Passcode.');
     } finally {
       setSavingAction(false);
+    }
+  }
+
+  async function handleSaveBranchPasscode(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        branchPasscodes?: BranchPasscodeStatus[];
+        message: string;
+      }>('/api/admin/settings/admin-passcode', {
+        method: 'POST',
+        body: encodeJsonBody({
+          branch: selectedPasscodeBranch,
+          newPasscode: newBranchPasscode,
+        }),
+      });
+      if (res.branchPasscodes) setBranchPasscodes(res.branchPasscodes);
+      setNewBranchPasscode('');
+      setNotice(res.message);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to update branch Server Admin Passcode.'
+      );
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleTestDbForm() {
+    setTestingDb(true);
+    setError(null);
+    setDbTestMsg(null);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/admin/database-connections/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          engine: dbEngine,
+          connectionTarget: dbEngine === 'sqlite-memory' ? ':memory:' : dbTarget,
+        }),
+      });
+      setDbTestMsg(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Database connection test failed.');
+    } finally {
+      setTestingDb(false);
+    }
+  }
+
+  async function handleSaveDbConnection(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    setDbTestMsg(null);
+    try {
+      const res = await apiFetch<{ message: string; test?: { message?: string } }>(
+        '/api/admin/database-connections',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: dbName,
+            engine: dbEngine,
+            connectionTarget: dbEngine === 'sqlite-memory' ? ':memory:' : dbTarget,
+            branch: dbBranch,
+          }),
+        }
+      );
+      setDbName('');
+      setNotice(res.message);
+      if (res.test?.message) setDbTestMsg(res.test.message);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save database connection.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleTestSavedDb(id: number) {
+    setError(null);
+    setNotice(null);
+    setDbTestMsg(null);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/admin/database-connections/test', {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      });
+      setDbTestMsg(res.message);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Connection test failed.');
+    }
+  }
+
+  async function handleActivateDb(id: number) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    setDbTestMsg(null);
+    try {
+      const res = await apiFetch<{ message: string }>(
+        `/api/admin/database-connections/${id}/activate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }
+      );
+      setNotice(res.message);
+      await loadAll();
+      onBudgetChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to switch database connection.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleDeleteDb(id: number) {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/admin/database-connections/${id}`, {
+        method: 'DELETE',
+      });
+      setNotice('Database connection profile removed.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete database connection.');
     }
   }
 
@@ -253,6 +441,11 @@ export function AdminDashboard({
 
   const kpis = overview?.kpis;
   const pendingReqs = overview?.passcodeRequests ?? [];
+  const branchOptions =
+    overview?.branches && overview.branches.length > 0 ? overview.branches : DEFAULT_BRANCHES;
+  const filteredActivity = (overview?.recentActivity ?? []).filter(
+    (act) => activityBranchFilter === 'ALL' || (act.userBranch || 'Headquarters') === activityBranchFilter
+  );
 
   return (
     <div className="space-y-6">
@@ -340,6 +533,18 @@ export function AdminDashboard({
             <ShieldCheck className="h-3.5 w-3.5" />
             SHA-256 Audit Ledger
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('database')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+              tab === 'database'
+                ? 'bg-[#0B1528] text-white'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Database className="h-3.5 w-3.5" />
+            Database Connection
+          </button>
         </div>
 
         <button
@@ -410,6 +615,7 @@ export function AdminDashboard({
                 <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
                   <tr>
                     <th className="px-4 py-3">User</th>
+                    <th className="px-4 py-3">Branch</th>
                     <th className="px-4 py-3">Role</th>
                     <th className="px-4 py-3">Budget (Used / Total)</th>
                     <th className="px-4 py-3">Queries · Blocked</th>
@@ -424,6 +630,20 @@ export function AdminDashboard({
                         <p className="text-[11px] text-slate-500">
                           {u.email} · {u.isActive ? 'Active' : 'Deactivated'}
                         </p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <select
+                          value={u.branch || 'Headquarters'}
+                          onChange={(e) => handleBranchChange(u, e.target.value)}
+                          aria-label={`Branch for ${u.email}`}
+                          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
+                        >
+                          {branchOptions.map((b) => (
+                            <option key={b} value={b}>
+                              {b}
+                            </option>
+                          ))}
+                        </select>
                       </td>
                       <td className="px-4 py-3">
                         <select
@@ -489,7 +709,7 @@ export function AdminDashboard({
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-700 shrink-0">
@@ -497,71 +717,186 @@ export function AdminDashboard({
                 </div>
                 <div>
                   <h3 className="font-display text-sm font-semibold text-slate-900">
-                    Server Admin Passcode (Admin-Only)
+                    Unique Server Admin Passcode per Branch
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Used for Admin Setup bootstrap and Administrator account recovery.{' '}
-                    {dbPasscodeSet
-                      ? `Custom database passcode active${passcodeUpdatedAt ? ` (updated ${new Date(passcodeUpdatedAt).toLocaleString()})` : ''}.`
-                      : envPasscodeActive
-                        ? 'Environment fallback passcode active.'
-                        : 'No Server Admin Passcode currently configured.'}
+                    Every branch has its own unique Server Admin Passcode for branch Admin Setup and account passcode recovery. Two branches cannot share the same passcode.
                   </p>
                 </div>
               </div>
             </div>
 
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {(branchPasscodes.length > 0
+                ? branchPasscodes
+                : branchOptions.map((b) => ({ branch: b, configured: false, updatedAt: null }))
+              ).map((bp) => (
+                <div
+                  key={bp.branch}
+                  onClick={() => setSelectedPasscodeBranch(bp.branch)}
+                  className={`cursor-pointer rounded-lg border p-3 text-xs transition-colors ${
+                    selectedPasscodeBranch === bp.branch
+                      ? 'border-blue-500 bg-blue-50/50'
+                      : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900 truncate">{bp.branch}</span>
+                    <span
+                      className={`font-medium ${
+                        bp.configured ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {bp.configured ? 'Unique Set' : 'Fallback'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {bp.updatedAt
+                      ? `Updated ${new Date(bp.updatedAt).toLocaleString()}`
+                      : 'Click to assign a unique passcode'}
+                  </p>
+                </div>
+              ))}
+            </div>
+
             <form
-              onSubmit={handleSaveServerAdminPasscode}
-              className="flex flex-col gap-3 sm:flex-row sm:items-center"
+              onSubmit={handleSaveBranchPasscode}
+              className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 sm:flex-row sm:items-center"
             >
+              <select
+                value={selectedPasscodeBranch}
+                onChange={(e) => setSelectedPasscodeBranch(e.target.value)}
+                aria-label="Select branch for Server Admin Passcode"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              >
+                {branchOptions.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+
               <div className="relative flex-1 max-w-sm">
                 <input
-                  type={showServerPasscode ? 'text' : 'password'}
+                  type={showBranchPasscode ? 'text' : 'password'}
                   required
                   minLength={8}
-                  value={newServerPasscode}
-                  onChange={(e) => setNewServerPasscode(e.target.value)}
-                  placeholder="Enter new Server Admin Passcode (min 8 chars)"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  value={newBranchPasscode}
+                  onChange={(e) => setNewBranchPasscode(e.target.value)}
+                  placeholder={`Unique passcode for ${selectedPasscodeBranch} (min 8 chars)`}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 pr-9 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
                 />
                 <button
                   type="button"
-                  onClick={() => setShowServerPasscode((v) => !v)}
+                  onClick={() => setShowBranchPasscode((v) => !v)}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
                 >
-                  {showServerPasscode ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
+                  {showBranchPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setNewBranchPasscode(generateUniquePasscodeSample(selectedPasscodeBranch));
+                  setShowBranchPasscode(true);
+                }}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Generate Unique
+              </button>
+
               <button
                 type="submit"
                 disabled={savingAction}
-                className="rounded-lg bg-[#0B1528] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
               >
-                Rotate Server Admin Passcode
+                Save Branch Passcode
               </button>
             </form>
+
+            <div className="border-t border-slate-200 pt-4 space-y-3">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900">
+                  Global Fallback Server Admin Passcode
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Used only for branches that do not yet have a custom branch passcode.{' '}
+                  {dbPasscodeSet
+                    ? `Custom global fallback active${passcodeUpdatedAt ? ` (updated ${new Date(passcodeUpdatedAt).toLocaleString()})` : ''}.`
+                    : envPasscodeActive
+                      ? 'Environment fallback passcode active.'
+                      : 'No global fallback passcode currently configured.'}
+                </p>
+              </div>
+
+              <form
+                onSubmit={handleSaveServerAdminPasscode}
+                className="flex flex-col gap-3 sm:flex-row sm:items-center"
+              >
+                <div className="relative flex-1 max-w-sm">
+                  <input
+                    type={showServerPasscode ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={newServerPasscode}
+                    onChange={(e) => setNewServerPasscode(e.target.value)}
+                    placeholder="Enter global fallback passcode (min 8 chars)"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowServerPasscode((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    {showServerPasscode ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingAction}
+                  className="rounded-lg bg-[#0B1528] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                >
+                  Rotate Global Fallback Passcode
+                </button>
+              </form>
+            </div>
           </div>
         </div>
       )}
 
       {tab === 'queries' && overview && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-500">
-              Latest 40 system-wide analytical evaluations (sensitive DP outputs remain private).
+              Latest 40 system-wide analytical evaluations across all branches (sensitive DP outputs remain private).
             </p>
-            <button
-              type="button"
-              onClick={onOpenFullHistory}
-              className="text-xs font-medium text-blue-600 hover:text-blue-700"
-            >
-              Open Full Query History →
-            </button>
+            <div className="flex items-center gap-3">
+              <select
+                value={activityBranchFilter}
+                onChange={(e) => setActivityBranchFilter(e.target.value)}
+                aria-label="Filter recent activity by branch"
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700"
+              >
+                <option value="ALL">All Branches</option>
+                {branchOptions.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={onOpenFullHistory}
+                className="text-xs font-medium text-blue-600 hover:text-blue-700"
+              >
+                Open Full Query History →
+              </button>
+            </div>
           </div>
 
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
@@ -570,48 +905,61 @@ export function AdminDashboard({
                 <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
                   <tr>
                     <th className="px-4 py-3">ID · Operation</th>
-                    <th className="px-4 py-3">Analyst</th>
+                    <th className="px-4 py-3">Analyst · Branch</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Risk · Sim</th>
                     <th className="px-4 py-3 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {overview.recentActivity.map((act) => (
-                    <tr key={act.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3">
-                        <p className="font-mono text-slate-900">
-                          #{act.id} · {act.operationType}({act.targetAttribute})
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {new Date(act.createdAt).toLocaleString()}
-                        </p>
-                      </td>
-                      <td className="px-4 py-3 text-slate-700">{act.userEmail}</td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`font-medium ${
-                            act.status === 'Allowed' ? 'text-emerald-700' : 'text-rose-700'
-                          }`}
-                        >
-                          {act.status}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
-                        {act.riskScore} ({act.riskLevel}) · {Math.round(act.similarityScore * 100)}%
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteQuery(act.id)}
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Delete
-                        </button>
+                  {filteredActivity.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                        No query evaluations recorded for the selected branch.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredActivity.map((act) => (
+                      <tr key={act.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3">
+                          <p className="font-mono text-slate-900">
+                            #{act.id} · {act.operationType}({act.targetAttribute})
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {new Date(act.createdAt).toLocaleString()}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 text-slate-700">
+                          <p>{act.userEmail}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {act.userBranch || 'Headquarters'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`font-medium ${
+                              act.status === 'Allowed' ? 'text-emerald-700' : 'text-rose-700'
+                            }`}
+                          >
+                            {act.status}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
+                          {act.riskScore} ({act.riskLevel}) · {Math.round(act.similarityScore * 100)}%
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteQuery(act.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -670,6 +1018,274 @@ export function AdminDashboard({
                       </td>
                       <td className="px-4 py-3 text-slate-500 whitespace-nowrap">
                         {new Date(log.timestamp).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'database' && dbData && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-blue-600 shrink-0">
+                  <Database className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Active Python Database Connection
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    SQLite {dbData.active.sqliteVersion} ({dbData.active.journalMode} mode) · Target:{' '}
+                    <span className="font-mono text-slate-800">{dbData.active.target}</span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={testingDb}
+                onClick={async () => {
+                  const activeConn = dbData.connections.find((c) => c.isActive);
+                  if (activeConn) {
+                    await handleTestSavedDb(activeConn.id);
+                  } else {
+                    setDbEngine(
+                      dbData.active.engine === 'sqlite-memory' ? 'sqlite-memory' : 'sqlite'
+                    );
+                    setDbTarget(dbData.active.target);
+                    await handleTestDbForm();
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${testingDb ? 'animate-spin' : ''}`} />
+                Test Active Connection
+              </button>
+            </div>
+
+            {dbTestMsg && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-mono text-emerald-900">
+                {dbTestMsg}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <span className="text-slate-500">Tables</span>
+                <p className="mt-1 font-mono font-semibold text-slate-900">
+                  {dbData.active.tableCount}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <span className="text-slate-500">Users</span>
+                <p className="mt-1 font-mono font-semibold text-slate-900">
+                  {dbData.active.counts.users}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <span className="text-slate-500">Queries</span>
+                <p className="mt-1 font-mono font-semibold text-slate-900">
+                  {dbData.active.counts.queries}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <span className="text-slate-500">Employees Rows</span>
+                <p className="mt-1 font-mono font-semibold text-slate-900">
+                  {dbData.active.counts.employees}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <span className="text-slate-500">Storage Size</span>
+                <p className="mt-1 font-mono font-semibold text-slate-900">
+                  {(dbData.active.fileSizeBytes / 1024).toFixed(1)} KB
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <form
+            onSubmit={handleSaveDbConnection}
+            className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4"
+          >
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                Configure New Database Connection
+              </h3>
+              <p className="text-xs text-slate-500">
+                Add a SQLite branch vault file, in-memory database, or test a remote TCP database host.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Connection Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={80}
+                  value={dbName}
+                  onChange={(e) => setDbName(e.target.value)}
+                  placeholder="North Branch Vault"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Database Engine
+                </label>
+                <select
+                  value={dbEngine}
+                  onChange={(e) => {
+                    const next = e.target.value as 'sqlite' | 'sqlite-memory' | 'tcp';
+                    setDbEngine(next);
+                    if (next === 'sqlite-memory') {
+                      setDbTarget(':memory:');
+                    } else if (next === 'sqlite' && dbTarget === ':memory:') {
+                      setDbTarget('./data/branch_vault.db');
+                    } else if (next === 'tcp' && (dbTarget === ':memory:' || dbTarget.endsWith('.db'))) {
+                      setDbTarget('127.0.0.1:5432');
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  <option value="sqlite">Local SQLite File (.db)</option>
+                  <option value="sqlite-memory">In-Memory SQLite</option>
+                  <option value="tcp">Remote DB Host (TCP Probe)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Branch Scope
+                </label>
+                <select
+                  value={dbBranch}
+                  onChange={(e) => setDbBranch(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  <option value="All Branches">All Branches</option>
+                  {branchOptions.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {dbEngine === 'tcp' ? 'Host : Port or URI' : 'File Path / Target'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={dbEngine === 'sqlite-memory'}
+                  value={dbEngine === 'sqlite-memory' ? ':memory:' : dbTarget}
+                  onChange={(e) => setDbTarget(e.target.value)}
+                  placeholder={dbEngine === 'tcp' ? 'db.internal:5432' : './data/north_branch.db'}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none disabled:bg-slate-50"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={testingDb}
+                onClick={handleTestDbForm}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${testingDb ? 'animate-spin' : ''}`} />
+                Test Connection
+              </button>
+              <button
+                type="submit"
+                disabled={savingAction}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Save Connection
+              </button>
+            </div>
+          </form>
+
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th className="px-4 py-3">Connection Profile</th>
+                    <th className="px-4 py-3">Engine · Target</th>
+                    <th className="px-4 py-3">Branch</th>
+                    <th className="px-4 py-3">Status · Latency</th>
+                    <th className="px-4 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {dbData.connections.map((conn) => (
+                    <tr key={conn.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3 font-medium text-slate-900">{conn.name}</td>
+                      <td className="px-4 py-3 font-mono text-slate-700">
+                        {conn.engine} · {conn.connectionTarget}
+                      </td>
+                      <td className="px-4 py-3 text-slate-700">{conn.branch}</td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`font-medium ${
+                            conn.isActive
+                              ? 'text-emerald-700'
+                              : conn.status === 'Error'
+                                ? 'text-rose-700'
+                                : 'text-slate-700'
+                          }`}
+                        >
+                          {conn.isActive ? 'Connected (Active)' : conn.status}
+                        </span>
+                        {conn.lastLatencyMs !== null && (
+                          <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                            ({conn.lastLatencyMs} ms)
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleTestSavedDb(conn.id)}
+                            className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Test
+                          </button>
+                          {!conn.isActive && conn.engine !== 'tcp' && (
+                            <button
+                              type="button"
+                              disabled={savingAction}
+                              onClick={() => handleActivateDb(conn.id)}
+                              className="rounded-md bg-[#0B1528] px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                            >
+                              Connect
+                            </button>
+                          )}
+                          {!conn.isActive && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDb(conn.id)}
+                              className="rounded-md border border-rose-200 px-2 py-1 text-xs text-rose-700 hover:bg-rose-50"
+                              aria-label={`Delete connection ${conn.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

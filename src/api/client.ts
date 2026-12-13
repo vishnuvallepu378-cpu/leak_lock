@@ -1,7 +1,27 @@
-let memoryAuthToken: string | null = null;
+const TOKEN_STORAGE_KEY = 'leaklock_auth_token';
+
+function readStoredToken(): string | null {
+  try {
+    const val = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+let memoryAuthToken: string | null = typeof window !== 'undefined' ? readStoredToken() : null;
 
 export function setAuthToken(token: string | null) {
   memoryAuthToken = token ? token.trim() : null;
+  try {
+    if (memoryAuthToken) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, memoryAuthToken);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or sandbox restrictions
+  }
 }
 
 export function getAuthToken(): string | null {

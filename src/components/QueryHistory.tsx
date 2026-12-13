@@ -23,12 +23,21 @@ interface QueryHistoryProps {
   onDataChanged: () => void;
 }
 
+const DEFAULT_BRANCHES = [
+  'Headquarters',
+  'North Branch',
+  'South Branch',
+  'East Branch',
+  'West Branch',
+];
+
 export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
   const isAdmin = user.role === 'Admin';
-  const [scope, setScope] = useState<'mine' | 'all'>('mine');
+  const [scope, setScope] = useState<'mine' | 'all'>(isAdmin ? 'all' : 'mine');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [riskFilter, setRiskFilter] = useState('ALL');
+  const [branchFilter, setBranchFilter] = useState('ALL');
   const [page, setPage] = useState(1);
 
   const [data, setData] = useState<QueryHistoryResponse | null>(null);
@@ -54,6 +63,9 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
       if (search.trim()) {
         params.set('encodedSearch', toBase64Utf8(search.trim()));
       }
+      if (scope === 'all' && isAdmin && branchFilter !== 'ALL') {
+        params.set('branch', branchFilter);
+      }
       const endpoint =
         scope === 'all' && isAdmin
           ? `/api/admin/queries/history?${params.toString()}`
@@ -66,7 +78,7 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, page, riskFilter, scope, search, statusFilter]);
+  }, [branchFilter, isAdmin, page, riskFilter, scope, search, statusFilter]);
 
   useEffect(() => {
     void fetchHistory();
@@ -123,6 +135,7 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
   }
 
   const items = data?.items ?? [];
+  const branchOptions = data?.branches && data.branches.length > 0 ? data.branches : DEFAULT_BRANCHES;
   const allSelected = items.length > 0 && items.every((it) => selectedIds.includes(it.id));
 
   return (
@@ -199,6 +212,25 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
             <option value="High">High</option>
             <option value="Critical">Critical</option>
           </select>
+
+          {isAdmin && scope === 'all' && (
+            <select
+              value={branchFilter}
+              onChange={(e) => {
+                setBranchFilter(e.target.value);
+                setPage(1);
+              }}
+              aria-label="Filter by branch"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value="ALL">All Branches</option>
+              {branchOptions.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {isAdmin && scope === 'all' && selectedIds.length > 0 && (
@@ -293,7 +325,9 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
                     {scope === 'all' && (
                       <td className="px-4 py-3 text-slate-700">
                         <p className="font-medium">{item.userName}</p>
-                        <p className="text-[11px] text-slate-500">{item.userEmail}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {item.userEmail} · {item.userBranch || 'Headquarters'}
+                        </p>
                       </td>
                     )}
                     <td className="px-4 py-3">
@@ -387,6 +421,9 @@ export function QueryHistory({ user, onDataChanged }: QueryHistoryProps) {
                 <p className="text-xs text-slate-500">
                   {detailItem.status} · Risk {detailItem.riskScore} ({detailItem.riskLevel}) ·{' '}
                   {detailItem.epsilonCost.toFixed(2)} ε
+                  {detailItem.userEmail
+                    ? ` · ${detailItem.userEmail} (${detailItem.userBranch || 'Headquarters'})`
+                    : ''}
                 </p>
               </div>
               <button

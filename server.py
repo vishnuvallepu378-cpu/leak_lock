@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import mimetypes
@@ -214,13 +215,17 @@ def create_server(host: str = "0.0.0.0", port: int = 3000, dist_dir: Path | None
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Leak Lock Python Server")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "3000")))
+    args, _ = parser.parse_known_args()
+
     dist_path = Path.cwd() / "dist"
     if not (dist_path / "index.html").is_file() and os.environ.get("NODE_ENV") != "production":
         subprocess.run(["npm", "run", "build"], check=True)
 
-    port = int(os.environ.get("PORT", "3000"))
-    httpd = create_server("0.0.0.0", port, dist_dir=dist_path)
-    print(f"Leak Lock Python server listening on http://0.0.0.0:{port}", flush=True)
+    httpd = create_server(args.host, args.port, dist_dir=dist_path)
+    print(f"Leak Lock Python server listening on http://{args.host}:{args.port}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

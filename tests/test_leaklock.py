@@ -543,6 +543,498 @@ class LeakLockPythonTestSuite(unittest.TestCase):
         )
         self.assertEqual(status, 200)
 
+    def test_02_admin_sign_in_and_per_user_history_isolation(self) -> None:
+        reset_db_for_tests()
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "InitialServerPass#99"
+
+        # Register User A and submit a query
+        status, reg_a = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "User Alpha",
+                "email": "alpha@leaklock.dev",
+                "password": "AlphaPass#2026",
+                "acceptTerms": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        token_a = reg_a["token"]
+
+        status, q_a = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=token_a,
+            body={
+                "queryText": "SELECT AVG(salary) FROM employees WHERE department = 'Department A'",
+                "epsilonCost": 0.5,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(q_a["status"], "Allowed")
+
+        # Register User B and submit a different query
+        status, reg_b = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "User Beta",
+                "email": "beta@leaklock.dev",
+                "password": "BetaPass#2026",
+                "acceptTerms": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        token_b = reg_b["token"]
+
+        status, q_b = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=token_b,
+            body={
+                "queryText": "SELECT AVG(bonus) FROM employees WHERE department = 'Department C'",
+                "epsilonCost": 0.5,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(q_b["status"], "Allowed")
+
+        # Re-login User A and confirm only User A's history is visible
+        status, login_a = self.req_json(
+            "/api/auth/login",
+            method="POST",
+            body={"email": "alpha@leaklock.dev", "password": "AlphaPass#2026"},
+        )
+        self.assertEqual(status, 200)
+        _, hist_a = self.req_json("/api/queries/history", token=login_a["token"])
+        self.assertEqual(hist_a["total"], 1)
+        self.assertEqual(hist_a["items"][0]["id"], q_a["queryId"])
+
+        # Confirm User B sees only User B's history
+        _, hist_b = self.req_json("/api/queries/history", token=token_b)
+        self.assertEqual(hist_b["total"], 1)
+        self.assertEqual(hist_b["items"][0]["id"], q_b["queryId"])
+
+        # Standard user rejected when using Admin Sign In (expectedRole='Admin')
+        status, denied = self.req_json(
+            "/api/auth/login",
+            method="POST",
+            body={
+                "email": "alpha@leaklock.dev",
+                "password": "AlphaPass#2026",
+                "expectedRole": "Admin",
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("Administrator", denied["error"])
+
+        # Admin account created via bootstrap can sign in via Admin Sign In
+        status, boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "Root Admin",
+                        "email": "root.admin@leaklock.dev",
+                        "password": "RootAdmin#2026",
+                        "passcode": "InitialServerPass#99",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 201)
+
+        status, admin_login = self.req_json(
+            "/api/auth/login",
+            method="POST",
+            body={
+                "email": "root.admin@leaklock.dev",
+                "password": "RootAdmin#2026",
+                "expectedRole": "Admin",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(admin_login["user"]["role"], "Admin")
+
+    def test_03_admin_all_history_and_branch_management(self) -> None:
+        reset_db_for_tests()
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "InitialServerPass#99"
+
+        # Register users across multiple branches (plus default Headquarters)
+        status, reg_north = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "North Analyst",
+                "email": "north@leaklock.dev",
+                "branch": "North Branch",
+                "password": "NorthPass#2026",
+                "acceptTerms": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(reg_north["user"]["branch"], "North Branch")
+
+        status, reg_south = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "South Analyst",
+                "email": "south@leaklock.dev",
+                "branch": "South Branch",
+                "password": "SouthPass#2026",
+                "acceptTerms": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(reg_south["user"]["branch"], "South Branch")
+
+        status, reg_hq = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "HQ Analyst",
+                "email": "hq@leaklock.dev",
+                "password": "HqPass#2026",
+                "acceptTerms": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(reg_hq["user"]["branch"], "Headquarters")
+
+        # Each analyst submits a query
+        _, q_north = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=reg_north["token"],
+            body={
+                "queryText": "SELECT AVG(salary) FROM employees WHERE department = 'Department A'",
+                "epsilonCost": 0.5,
+            },
+        )
+        _, q_south = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=reg_south["token"],
+            body={
+                "queryText": "SELECT AVG(bonus) FROM employees WHERE department = 'Department B'",
+                "epsilonCost": 0.5,
+            },
+        )
+        _, q_hq = self.req_json(
+            "/api/queries/submit",
+            method="POST",
+            token=reg_hq["token"],
+            body={
+                "queryText": "SELECT COUNT(*) FROM employees",
+                "epsilonCost": 0.5,
+            },
+        )
+
+        # Admin claims access and views ALL users' history
+        status, boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "Branch Admin",
+                        "email": "branch.admin@leaklock.dev",
+                        "branch": "Headquarters",
+                        "password": "BranchAdmin#2026",
+                        "passcode": "InitialServerPass#99",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 201)
+        admin_token = boot["token"]
+
+        status, all_hist = self.req_json("/api/admin/queries/history", token=admin_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(all_hist["total"], 3)
+        returned_ids = {item["id"] for item in all_hist["items"]}
+        self.assertEqual(returned_ids, {q_north["queryId"], q_south["queryId"], q_hq["queryId"]})
+        branches_by_id = {item["id"]: item["userBranch"] for item in all_hist["items"]}
+        self.assertEqual(branches_by_id[q_north["queryId"]], "North Branch")
+        self.assertEqual(branches_by_id[q_south["queryId"]], "South Branch")
+        self.assertEqual(branches_by_id[q_hq["queryId"]], "Headquarters")
+
+        # Filter admin history by branch
+        branch_q = urllib.parse.quote("North Branch")
+        status, north_hist = self.req_json(
+            f"/api/admin/queries/history?branch={branch_q}",
+            token=admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(north_hist["total"], 1)
+        self.assertEqual(north_hist["items"][0]["id"], q_north["queryId"])
+
+        # Admin query detail includes userBranch
+        status, detail = self.req_json(f"/api/admin/queries/{q_south['queryId']}", token=admin_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["query"]["userBranch"], "South Branch")
+
+        # Admin reassigns North Analyst to East Branch
+        north_user_id = reg_north["user"]["id"]
+        status, branch_upd = self.req_json(
+            f"/api/admin/users/{north_user_id}/branch",
+            method="PATCH",
+            token=admin_token,
+            body={"branch": "East Branch"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(branch_upd["branch"], "East Branch")
+
+        status, overview = self.req_json("/api/admin/overview", token=admin_token)
+        self.assertEqual(status, 200)
+        north_summary = next(u for u in overview["users"] if u["id"] == north_user_id)
+        self.assertEqual(north_summary["branch"], "East Branch")
+        self.assertIn("East Branch", overview["branches"])
+
+        east_q = urllib.parse.quote("East Branch")
+        status, east_hist = self.req_json(
+            f"/api/admin/queries/history?branch={east_q}",
+            token=admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(east_hist["total"], 1)
+        self.assertEqual(east_hist["items"][0]["id"], q_north["queryId"])
+
+    def test_04_unique_branch_admin_passcodes_and_database_connections(self) -> None:
+        reset_db_for_tests()
+        os.environ["LEAKLOCK_ADMIN_PASSCODE"] = "InitialServerPass#99"
+
+        # Bootstrap Headquarters admin and register a North Branch analyst
+        status, boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "HQ Admin",
+                        "email": "hq.admin@leaklock.dev",
+                        "branch": "Headquarters",
+                        "password": "HqAdminPass#2026",
+                        "passcode": "InitialServerPass#99",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 201)
+        admin_token = boot["token"]
+
+        status, reg_north = self.req_json(
+            "/api/auth/register",
+            method="POST",
+            body={
+                "fullName": "North Analyst",
+                "email": "north.user@leaklock.dev",
+                "branch": "North Branch",
+                "password": "NorthUser#2026",
+                "acceptTerms": True,
+            },
+        )
+        self.assertEqual(status, 201)
+
+        # User login verifies branch when provided
+        status, wrong_branch_login = self.req_json(
+            "/api/auth/login",
+            method="POST",
+            body={
+                "email": "north.user@leaklock.dev",
+                "password": "NorthUser#2026",
+                "branch": "South Branch",
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("North Branch", wrong_branch_login["error"])
+
+        status, ok_branch_login = self.req_json(
+            "/api/auth/login",
+            method="POST",
+            body={
+                "email": "north.user@leaklock.dev",
+                "password": "NorthUser#2026",
+                "branch": "North Branch",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(ok_branch_login["user"]["branch"], "North Branch")
+
+        # Assign unique passcodes to North Branch and South Branch
+        status, set_north = self.req_json(
+            "/api/admin/settings/admin-passcode",
+            method="POST",
+            token=admin_token,
+            body={"encodedPayload": encode_b64({"branch": "North Branch", "newPasscode": "NorthBranchKey#11"})},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(set_north["branch"], "North Branch")
+
+        # Duplicate passcode on another branch must be rejected (409)
+        status, dup_err = self.req_json(
+            "/api/admin/settings/admin-passcode",
+            method="POST",
+            token=admin_token,
+            body={"encodedPayload": encode_b64({"branch": "South Branch", "newPasscode": "NorthBranchKey#11"})},
+        )
+        self.assertEqual(status, 409)
+        self.assertIn("unique Server Admin Passcode", dup_err["error"])
+
+        status, set_south = self.req_json(
+            "/api/admin/settings/admin-passcode",
+            method="POST",
+            token=admin_token,
+            body={"encodedPayload": encode_b64({"branch": "South Branch", "newPasscode": "SouthBranchKey#22"})},
+        )
+        self.assertEqual(status, 200)
+
+        # Bootstrap for North Branch rejects South Branch passcode and accepts North Branch passcode
+        status, bad_boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "North Admin",
+                        "email": "north.admin@leaklock.dev",
+                        "branch": "North Branch",
+                        "password": "NorthAdmin#2026",
+                        "passcode": "SouthBranchKey#22",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 401)
+
+        status, ok_boot = self.req_json(
+            "/api/auth/bootstrap",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "fullName": "North Admin",
+                        "email": "north.admin@leaklock.dev",
+                        "branch": "North Branch",
+                        "password": "NorthAdmin#2026",
+                        "passcode": "NorthBranchKey#11",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(ok_boot["user"]["branch"], "North Branch")
+
+        # Recovering North Branch user's passcode requires North Branch's unique passcode
+        status, bad_rec = self.req_json(
+            "/api/auth/admin-recover-passcode",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "email": "north.user@leaklock.dev",
+                        "passcode": "SouthBranchKey#22",
+                        "newPassword": "NorthRecovered#2026",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 401)
+
+        status, ok_rec = self.req_json(
+            "/api/auth/admin-recover-passcode",
+            method="POST",
+            body={
+                "encodedPayload": encode_b64(
+                    {
+                        "email": "north.user@leaklock.dev",
+                        "passcode": "NorthBranchKey#11",
+                        "newPassword": "NorthRecovered#2026",
+                    }
+                )
+            },
+        )
+        self.assertEqual(status, 200)
+
+        # Database connection list, test, create, activate (preserving session), and cleanup
+        status, db_list = self.req_json("/api/admin/database-connections", token=admin_token)
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(db_list["connections"]), 1)
+        self.assertEqual(db_list["active"]["target"], ":memory:")
+
+        temp_db = f"/tmp/leaklock_test_{os.getpid()}.db"
+        for suffix in ("", "-wal", "-shm"):
+            p = f"{temp_db}{suffix}"
+            if os.path.exists(p):
+                os.remove(p)
+
+        try:
+            status, test_res = self.req_json(
+                "/api/admin/database-connections/test",
+                method="POST",
+                token=admin_token,
+                body={"engine": "sqlite", "connectionTarget": temp_db},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(test_res["ok"])
+
+            status, created = self.req_json(
+                "/api/admin/database-connections",
+                method="POST",
+                token=admin_token,
+                body={
+                    "name": "Temp Branch SQLite",
+                    "engine": "sqlite",
+                    "connectionTarget": temp_db,
+                    "branch": "North Branch",
+                },
+            )
+            self.assertEqual(status, 201)
+            new_conn_id = created["id"]
+
+            status, activated = self.req_json(
+                f"/api/admin/database-connections/{new_conn_id}/activate",
+                method="POST",
+                token=admin_token,
+                body={},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(activated["active"]["target"], temp_db)
+
+            # Session stays valid after live switch
+            status, me_after = self.req_json("/api/auth/me", token=admin_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(me_after["user"]["email"], "hq.admin@leaklock.dev")
+
+            # Cannot delete active connection; non-active connection can be deleted
+            active_conn_id = activated["activeConnectionId"]
+            status, del_active = self.req_json(
+                f"/api/admin/database-connections/{active_conn_id}",
+                method="DELETE",
+                token=admin_token,
+            )
+            self.assertEqual(status, 400)
+
+            status, db_list_after = self.req_json("/api/admin/database-connections", token=admin_token)
+            inactive = next(c for c in db_list_after["connections"] if not c["isActive"])
+            status, del_inactive = self.req_json(
+                f"/api/admin/database-connections/{inactive['id']}",
+                method="DELETE",
+                token=admin_token,
+            )
+            self.assertEqual(status, 200)
+        finally:
+            reset_db_for_tests()
+            for suffix in ("", "-wal", "-shm"):
+                p = f"{temp_db}{suffix}"
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

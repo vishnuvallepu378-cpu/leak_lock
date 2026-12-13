@@ -9,15 +9,28 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { apiFetch, encodeJsonBody, setAuthToken } from '../api/client.ts';
-import type { AuthConfig, AuthUser } from '../types/leaklock.ts';
+import type { AuthConfig, AuthUser, NavTab } from '../types/leaklock.ts';
 import emblemImg from '../assets/images/leak_lock_emblem_1797061078198.jpg';
 
 interface AuthViewsProps {
-  onAuthenticated: (user: AuthUser, token: string, verificationNotice?: string | null) => void;
+  onAuthenticated: (
+    user: AuthUser,
+    token: string,
+    verificationNotice?: string | null,
+    preferredTab?: NavTab
+  ) => void;
 }
 
-type AuthMode = 'login' | 'register' | 'bootstrap' | 'forgot';
+type AuthMode = 'login' | 'admin-login' | 'register' | 'bootstrap' | 'forgot';
 type ForgotSubTab = 'request' | 'admin-recover';
+
+const DEFAULT_BRANCHES = [
+  'Headquarters',
+  'North Branch',
+  'South Branch',
+  'East Branch',
+  'West Branch',
+];
 
 declare global {
   interface Window {
@@ -43,6 +56,8 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
+  const [branch, setBranch] = useState('Headquarters');
+  const [customBranch, setCustomBranch] = useState('');
   const [password, setPassword] = useState('');
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
@@ -141,6 +156,16 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
     config && (!config.hasAdminAccount || config.adminPasscodeConfigured)
   );
 
+  const resolvedBranch =
+    branch === '__custom__' ? customBranch.trim() || 'Headquarters' : branch;
+  const availableBranches =
+    config?.branches && config.branches.length > 0 ? config.branches : DEFAULT_BRANCHES;
+  const branchPasscodeRequired = Boolean(
+    (config?.branchPasscodesConfigured && config.branchPasscodesConfigured[resolvedBranch]) ||
+      config?.globalAdminPasscodeConfigured ||
+      config?.adminPasscodeConfigured
+  );
+
   function switchMode(next: AuthMode) {
     setMode(next);
     setError(null);
@@ -154,13 +179,19 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
     setSubmitting(true);
 
     try {
-      if (mode === 'login') {
+      if (mode === 'login' || mode === 'admin-login') {
         const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
           method: 'POST',
-          body: JSON.stringify({ email, password, rememberMe }),
+          body: JSON.stringify({
+            email,
+            password,
+            branch: resolvedBranch,
+            rememberMe,
+            expectedRole: mode === 'admin-login' ? 'Admin' : undefined,
+          }),
         });
         setAuthToken(res.token);
-        onAuthenticated(res.user, res.token);
+        onAuthenticated(res.user, res.token, null, mode === 'admin-login' ? 'admin' : 'dashboard');
         return;
       }
 
@@ -171,23 +202,35 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
           verificationToken?: string;
         }>('/api/auth/register', {
           method: 'POST',
-          body: JSON.stringify({ fullName, email, password, acceptTerms }),
+          body: JSON.stringify({
+            fullName,
+            email,
+            branch: resolvedBranch,
+            password,
+            acceptTerms,
+          }),
         });
         setAuthToken(res.token);
         const notice = res.verificationToken
-          ? `Account created. Email verification code: ${res.verificationToken}`
+          ? `Account saved to database. Email verification code: ${res.verificationToken}`
           : null;
-        onAuthenticated(res.user, res.token, notice);
+        onAuthenticated(res.user, res.token, notice, 'dashboard');
         return;
       }
 
       if (mode === 'bootstrap') {
         const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/bootstrap', {
           method: 'POST',
-          body: encodeJsonBody({ fullName, email, password, passcode }),
+          body: encodeJsonBody({
+            fullName,
+            email,
+            branch: resolvedBranch,
+            password,
+            passcode,
+          }),
         });
         setAuthToken(res.token);
-        onAuthenticated(res.user, res.token);
+        onAuthenticated(res.user, res.token, null, 'admin');
         return;
       }
 
@@ -282,11 +325,11 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
 
       <div className="flex-1 flex items-center justify-center p-6 sm:p-10">
         <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm">
-          <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs font-medium">
+          <div className="flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs font-medium gap-1">
             <button
               type="button"
               onClick={() => switchMode('login')}
-              className={`flex-1 rounded-md py-2 transition-colors ${
+              className={`flex-1 min-w-[70px] rounded-md py-2 px-2 transition-colors ${
                 mode === 'login' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -294,8 +337,19 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
             </button>
             <button
               type="button"
+              onClick={() => switchMode('admin-login')}
+              className={`flex-1 min-w-[90px] rounded-md py-2 px-2 transition-colors ${
+                mode === 'admin-login'
+                  ? 'bg-[#0B1528] text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Admin Sign In
+            </button>
+            <button
+              type="button"
               onClick={() => switchMode('register')}
-              className={`flex-1 rounded-md py-2 transition-colors ${
+              className={`flex-1 min-w-[96px] rounded-md py-2 px-2 transition-colors ${
                 mode === 'register' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -305,7 +359,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               <button
                 type="button"
                 onClick={() => switchMode('bootstrap')}
-                className={`flex-1 rounded-md py-2 transition-colors ${
+                className={`flex-1 min-w-[88px] rounded-md py-2 px-2 transition-colors ${
                   mode === 'bootstrap'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
@@ -315,6 +369,24 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               </button>
             )}
           </div>
+
+          {mode === 'admin-login' && (
+            <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+              <p className="font-semibold text-slate-900">Administrator Sign In</p>
+              <p className="mt-0.5 text-slate-600">
+                Sign in with an Administrator account to manage users, privacy budgets, and SHA-256 audit logs.
+              </p>
+              {config && !config.hasAdminAccount && (
+                <button
+                  type="button"
+                  onClick={() => switchMode('bootstrap')}
+                  className="mt-2 font-medium text-blue-600 hover:text-blue-700"
+                >
+                  No Admin account created yet → Open Admin Setup
+                </button>
+              )}
+            </div>
+          )}
 
           {configError && (
             <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
@@ -408,6 +480,36 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               </div>
             )}
 
+            {mode !== 'forgot' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Branch</label>
+                <select
+                  value={branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                >
+                  {availableBranches.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                  <option value="__custom__">Other (Custom Branch)</option>
+                </select>
+                {branch === '__custom__' && (
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={60}
+                    value={customBranch}
+                    onChange={(e) => setCustomBranch(e.target.value)}
+                    placeholder="Enter branch name (e.g., Central Research)"
+                    className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  />
+                )}
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 {mode === 'forgot' && forgotTab === 'admin-recover'
@@ -445,7 +547,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                   <label className="block text-xs font-medium text-slate-700">
                     {mode === 'forgot' ? 'New Account Passcode' : 'Passcode'}
                   </label>
-                  {mode === 'login' && (
+                  {(mode === 'login' || mode === 'admin-login') && (
                     <button
                       type="button"
                       onClick={() => switchMode('forgot')}
@@ -476,11 +578,13 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               </div>
             )}
 
-            {((mode === 'bootstrap' && config?.adminPasscodeConfigured) ||
+            {((mode === 'bootstrap' && branchPasscodeRequired) ||
               (mode === 'forgot' && forgotTab === 'admin-recover')) && (
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Server Admin Passcode
+                  {mode === 'bootstrap'
+                    ? `Server Admin Passcode (${resolvedBranch})`
+                    : 'Branch / Server Admin Passcode'}
                 </label>
                 <div className="relative">
                   <input
@@ -488,7 +592,11 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                     required
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
-                    placeholder="Enter server-configured admin passcode"
+                    placeholder={
+                      mode === 'bootstrap'
+                        ? `Enter unique passcode for ${resolvedBranch}`
+                        : "Enter the user's branch Server Admin Passcode"
+                    }
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                   />
                   <button
@@ -503,7 +611,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               </div>
             )}
 
-            {mode === 'login' && (
+            {(mode === 'login' || mode === 'admin-login') && (
               <label className="flex items-center gap-2 text-xs text-slate-600">
                 <input
                   type="checkbox"
@@ -538,13 +646,15 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                 ? 'Processing...'
                 : mode === 'login'
                   ? 'Sign In to Workspace'
-                  : mode === 'register'
-                    ? 'Create Analyst Account'
-                    : mode === 'bootstrap'
-                      ? 'Claim Administrator Access'
-                      : forgotTab === 'request'
-                        ? 'Submit Reset Request'
-                        : 'Update User / Admin Passcode'}
+                  : mode === 'admin-login'
+                    ? 'Sign In as Administrator'
+                    : mode === 'register'
+                      ? 'Create Analyst Account'
+                      : mode === 'bootstrap'
+                        ? 'Claim Administrator Access'
+                        : forgotTab === 'request'
+                          ? 'Submit Reset Request'
+                          : 'Update User / Admin Passcode'}
             </button>
           </form>
 
